@@ -1,6 +1,11 @@
 import {useEffect, useMemo, useState} from 'react';
 import {AlertCircle, Loader2} from 'lucide-react';
-import {compileTikzInBrowser} from '../utils/browserTikz';
+import {
+  cacheCompiledTikz,
+  compileTikzInBrowser,
+  getCachedTikz,
+  getMemoryCachedTikz,
+} from '../utils/browserTikz';
 import {
   looksLikeMermaid,
   looksLikePlantUml,
@@ -13,7 +18,6 @@ import {PlantUmlFrame} from './PlantUmlFrame';
 import {PythonDiagramsFrame} from './PythonDiagramsFrame';
 import {SvgPanZoomCanvas} from './SvgPanZoomCanvas';
 
-const tikzClientCache = new Map<string, {svg: string; warnings: string[]}>();
 let apiTikzUnavailable =
   typeof window !== 'undefined' && /\.github\.io$/i.test(window.location.hostname);
 
@@ -58,11 +62,6 @@ export function TikzFrame({
     let cancelled = false;
     const controller = new AbortController();
 
-    setSvg(null);
-    setWarnings([]);
-    setError(null);
-    setLoading(true);
-
     if (!cleanedSource) {
       setSvg(null);
       setWarnings([]);
@@ -72,32 +71,42 @@ export function TikzFrame({
       return;
     }
 
-    if (reloadKey === 0 && tikzClientCache.has(cleanedSource)) {
-      const cached = tikzClientCache.get(cleanedSource)!;
-      setSvg(cached.svg);
-      setWarnings(cached.warnings);
-      setError(null);
-      setLoading(false);
-      onSvgReady?.(cached.svg);
-      return;
+    if (reloadKey === 0) {
+      const memHit = getMemoryCachedTikz(cleanedSource);
+      if (memHit) {
+        setSvg(memHit.svg);
+        setWarnings(memHit.warnings);
+        setError(null);
+        setLoading(false);
+        onSvgReady?.(memHit.svg);
+        return;
+      }
     }
+
+    // Clear previous diagram immediately when switching sources so stale SVGs never linger.
+    setSvg(null);
+    setWarnings([]);
+    setError(null);
+    setLoading(true);
+    setStatusMessage('Checking offline diagram cache…');
 
     const runInBrowser = async () => {
       try {
         const result = await compileTikzInBrowser(cleanedSource, {
+          signal: controller.signal,
+          priority: 'high',
           onProgress: (msg) => {
             if (!cancelled) setStatusMessage(msg);
           },
         });
         if (cancelled) return;
-        tikzClientCache.set(cleanedSource, result);
         setSvg(result.svg);
         setWarnings(result.warnings);
         setError(null);
         setLoading(false);
         onSvgReady?.(result.svg);
       } catch (err: unknown) {
-        if (cancelled) return;
+        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
         setSvg(null);
         setWarnings([]);
         setError(
@@ -108,30 +117,37 @@ export function TikzFrame({
       }
     };
 
-    setLoading(true);
-    setError(null);
+    const run = async () => {
+      if (reloadKey === 0) {
+        const cached = await getCachedTikz(cleanedSource);
+        if (cancelled) return;
+        if (cached) {
+          setSvg(cached.svg);
+          setWarnings(cached.warnings);
+          setError(null);
+          setLoading(false);
+          onSvgReady?.(cached.svg);
+          return;
+        }
+      }
 
-    if (apiTikzUnavailable) {
-      setStatusMessage('Preparing browser TeX engine…');
-      void runInBrowser();
-      return () => {
-        cancelled = true;
-        controller.abort();
-      };
-    }
+      if (apiTikzUnavailable) {
+        setStatusMessage('Preparing browser TeX engine…');
+        await runInBrowser();
+        return;
+      }
 
-    setStatusMessage('Compiling LaTeX / TikZ…');
-    fetch('/api/render/tikz', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({source: cleanedSource}),
-      signal: controller.signal,
-    })
-      .then(async (res) => {
+      setStatusMessage('Compiling LaTeX / TikZ…');
+      try {
+        const res = await fetch('/api/render/tikz', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({source: cleanedSource}),
+          signal: controller.signal,
+        });
         if (res.status === 405 || res.status === 404) {
           apiTikzUnavailable = true;
-          if (cancelled) return;
-          void runInBrowser();
+          if (!cancelled) await runInBrowser();
           return;
         }
         const data = (await res.json().catch(() => ({}))) as {
@@ -149,19 +165,22 @@ export function TikzFrame({
           return;
         }
         const nextWarnings = Array.isArray(data.warnings) ? data.warnings : [];
-        tikzClientCache.set(cleanedSource, {svg: data.svg, warnings: nextWarnings});
+        const compiled = {svg: data.svg, warnings: nextWarnings};
+        cacheCompiledTikz(cleanedSource, compiled);
         setSvg(data.svg);
         setWarnings(nextWarnings);
         setError(null);
         setLoading(false);
         onSvgReady?.(data.svg);
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (cancelled) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
         apiTikzUnavailable = true;
-        void runInBrowser();
-      });
+        await runInBrowser();
+      }
+    };
+
+    void run();
 
     return () => {
       cancelled = true;
@@ -233,7 +252,7 @@ export function TikzFrame({
         <Loader2 className="w-5 h-5 animate-spin text-slate-700" aria-hidden="true" />
         <p className="text-xs font-medium text-slate-700">{statusMessage}</p>
         <p className="text-[11px] text-slate-400">
-          Runs locally via WebAssembly — first load caches the TeX engine in your browser.
+          Runs locally via WebAssembly and saves results offline for instant repeat loads.
         </p>
       </div>
     );

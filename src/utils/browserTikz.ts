@@ -1,8 +1,9 @@
-import opentype from 'opentype.js';
-
-// Browser-native WebAssembly TikZ / CircuiTikZ compiler bridge.
-// Delegates the 69 MB TeX WASM engine to a dedicated Web Worker (tikz.worker.ts)
-// with a hard timeout so the UI, scrolling, and audio playback NEVER freeze.
+// Browser-native WebAssembly TikZ / CircuiTikZ compiler bridge with:
+// - Parallel Worker Pool (1-2 dedicated workers, lazy 2nd worker on demand)
+// - Priority queue ('high' interactive clicks jump ahead of 'low' background preloads)
+// - AbortSignal cancellation for queued clicks (instant slide switching without queue clogs)
+// - Persistent IndexedDB LRU cache so previously viewed or preloaded diagrams open in <5 ms
+// - Dynamic timeout that starts when compilation begins and refreshes on progress heartbeats
 
 const ALLOWED_PACKAGES = new Set([
   'circuitikz',
@@ -36,9 +37,15 @@ const DISALLOWED_TEX_PATTERNS: Array<{pattern: RegExp; reason: string}> = [
   },
 ];
 
-const MAX_SOURCE_LENGTH = 200_000;
-const MAX_CACHE_ENTRIES = 40;
-const COMPILE_TIMEOUT_MS = 60_000;
+export const MAX_TIKZ_SOURCE_LENGTH = 600_000;
+const MAX_MEMORY_CACHE_ENTRIES = 80;
+const MAX_IDB_CACHE_ENTRIES = 200;
+const BASE_COMPILE_TIMEOUT_MS = 90_000;
+const MAX_COMPILE_TIMEOUT_MS = 240_000;
+
+const IDB_NAME = 'html-canvas-tikz-cache-v1';
+const IDB_STORE = 'tikz_svgs';
+const CACHE_SCHEMA_VERSION = 'v2-worker-outlined';
 
 interface NormalizedTikzInput {
   body: string;
@@ -50,15 +57,8 @@ interface NormalizedTikzInput {
 
 type WorkerResponse =
   | {type: 'progress'; id: number; message: string}
-  | {type: 'result'; id: number; html: string}
+  | {type: 'result'; id: number; svg: string}
   | {type: 'error'; id: number; error: string};
-
-interface PendingJob {
-  resolve: (html: string) => void;
-  reject: (err: Error) => void;
-  onProgress?: (message: string) => void;
-  timeoutId: number;
-}
 
 export interface BrowserTikzResult {
   svg: string;
@@ -67,17 +67,61 @@ export interface BrowserTikzResult {
 
 export interface BrowserTikzOptions {
   onProgress?: (message: string) => void;
+  signal?: AbortSignal;
+  priority?: 'high' | 'low';
   fontBaseUrl?: string;
   texBaseUrl?: string;
 }
 
-const browserSvgCache = new Map<string, BrowserTikzResult>();
-const parsedFontCache = new Map<string, opentype.Font | null>();
-let renderQueue: Promise<unknown> = Promise.resolve();
+interface StoredCacheRecord {
+  key: string;
+  svg: string;
+  warnings: string[];
+  updatedAt: number;
+}
 
-let tikzWorker: Worker | null = null;
+interface PoolTask {
+  id: number;
+  cacheKey: string;
+  fullInput: string;
+  warnings: string[];
+  texBaseUrl: string;
+  fontBaseUrl: string;
+  priority: 'high' | 'low';
+  timeoutMs: number;
+  listeners: Set<{
+    resolve: (res: BrowserTikzResult) => void;
+    reject: (err: Error) => void;
+    onProgress?: (message: string) => void;
+    signal?: AbortSignal;
+    abortHandler?: () => void;
+  }>;
+  lastProgressMessage?: string;
+  running: boolean;
+}
+
+interface WorkerSlot {
+  index: number;
+  worker: Worker | null;
+  busyTask: PoolTask | null;
+  timeoutId: number | null;
+}
+
+const memorySvgCache = new Map<string, BrowserTikzResult>();
+const inFlightByKey = new Map<string, PoolTask>();
+const pendingQueue: PoolTask[] = [];
+const maxWorkers =
+  typeof navigator !== 'undefined' && (navigator.hardwareConcurrency ?? 2) >= 4 ? 2 : 1;
+const workerSlots: WorkerSlot[] = Array.from({length: maxWorkers}, (_, index) => ({
+  index,
+  worker: null,
+  busyTask: null,
+  timeoutId: null,
+}));
+
 let nextJobId = 1;
-const pendingJobs = new Map<number, PendingJob>();
+let idbPromise: Promise<IDBDatabase | null> | null = null;
+let idbDisabled = false;
 
 // Warm prefetch TeX assets in background immediately so first render is instant.
 if (typeof window !== 'undefined') {
@@ -92,85 +136,17 @@ if (typeof window !== 'undefined') {
   }, 1000);
 }
 
-function enqueueRender<T>(task: () => Promise<T>): Promise<T> {
-  const result = renderQueue.then(task, task);
-  renderQueue = result.then(
-    () => undefined,
-    () => undefined
-  );
-  return result;
-}
-
-function resetWorker(reason: string): void {
-  if (tikzWorker) {
-    try {
-      tikzWorker.terminate();
-    } catch {
-      // Ignore terminate errors
-    }
-    tikzWorker = null;
+function fastHashHex(str: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
   }
-  for (const [, job] of pendingJobs) {
-    window.clearTimeout(job.timeoutId);
-    job.reject(new Error(reason));
-  }
-  pendingJobs.clear();
-}
-
-function getTikzWorker(): Worker {
-  if (tikzWorker) return tikzWorker;
-  if (typeof Worker === 'undefined') {
-    throw new Error('This browser does not support Web Workers for in-browser TeX compilation.');
-  }
-  const worker = new Worker(new URL('./tikz.worker.ts', import.meta.url), {type: 'module'});
-  worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-    const msg = event.data;
-    const job = pendingJobs.get(msg.id);
-    if (!job) return;
-    if (msg.type === 'progress') {
-      job.onProgress?.(msg.message);
-      return;
-    }
-    window.clearTimeout(job.timeoutId);
-    pendingJobs.delete(msg.id);
-    if (msg.type === 'result') {
-      job.resolve(msg.html);
-    } else {
-      job.reject(new Error(msg.error));
-    }
-  };
-  worker.onerror = (event) => {
-    resetWorker(event.message || 'TeX Web Worker encountered an unexpected error.');
-  };
-  tikzWorker = worker;
-  return worker;
-}
-
-function compileInWorker(
-  fullInput: string,
-  texBaseUrl: string,
-  onProgress?: (message: string) => void
-): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    let worker: Worker;
-    try {
-      worker = getTikzWorker();
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('Failed to start TeX Web Worker.'));
-      return;
-    }
-
-    const id = nextJobId++;
-    const timeoutId = window.setTimeout(() => {
-      if (!pendingJobs.has(id)) return;
-      resetWorker(
-        'TikZ compilation timed out after 60 seconds. Check for syntax errors or infinite LaTeX loops.'
-      );
-    }, COMPILE_TIMEOUT_MS);
-
-    pendingJobs.set(id, {resolve, reject, onProgress, timeoutId});
-    worker.postMessage({id, fullInput, texBaseUrl});
-  });
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
 function unwrapCodeFence(raw: string): string {
@@ -182,7 +158,7 @@ function unwrapCodeFence(raw: string): string {
 }
 
 function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
-  let source = unwrapCodeFence(rawSource).replace(/^\uFEFF/, '').trim();
+  const source = unwrapCodeFence(rawSource).replace(/^\uFEFF/, '').trim();
   const warnings: string[] = [];
   const texPackages: Record<string, string> = {};
   const tikzLibs = new Set<string>();
@@ -282,6 +258,17 @@ function getTexPreamble(normalized: NormalizedTikzInput): string {
   return `${packagesStr}${libsStr}${extraStr}\n`;
 }
 
+function buildCanonicalCompileData(rawSource: string): {
+  fullInput: string;
+  cacheKey: string;
+  warnings: string[];
+} {
+  const normalized = normalizeTikzSource(rawSource);
+  const fullInput = getTexPreamble(normalized) + normalized.body;
+  const cacheKey = `${CACHE_SCHEMA_VERSION}:${fastHashHex(fullInput)}:${fullInput.length}`;
+  return {fullInput, cacheKey, warnings: normalized.warnings};
+}
+
 function getDefaultTexBaseUrl(): string {
   return new URL('vendor/tikz-tex/', document.baseURI).href;
 }
@@ -290,179 +277,322 @@ function getDefaultFontBaseUrl(): string {
   return new URL('vendor/tikz-fonts/bakoma/ttf/', document.baseURI).href;
 }
 
-function fastHashHex(str: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str.charCodeAt(i);
-    h1 ^= ch;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= ch ^ (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
+function openTikzCacheDb(): Promise<IDBDatabase | null> {
+  if (idbDisabled || typeof indexedDB === 'undefined') {
+    return Promise.resolve(null);
   }
-  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
-}
+  if (idbPromise) return idbPromise;
 
-function extractSvgElement(html: string): string {
-  const fragment = document.createRange().createContextualFragment(html);
-  const svg = fragment.querySelector('svg');
-  if (!svg) {
-    throw new Error('TikZ compilation produced no SVG element.');
-  }
-  return svg.outerHTML;
-}
-
-function decodeXmlEntities(raw: string): string {
-  return raw
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
-      const cp = parseInt(hex, 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
-    })
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const cp = parseInt(dec, 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : _m;
-    })
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
-}
-
-function getAttr(attrs: string, name: string): string | undefined {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
-  const m = attrs.match(re);
-  return m ? (m[1] ?? m[2]) : undefined;
-}
-
-function escapeAttr(val: string): string {
-  return val.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-}
-
-async function loadBrowserFont(
-  fontName: string,
-  fontBaseUrl: string
-): Promise<opentype.Font | null> {
-  if (!/^[a-z0-9_-]+$/i.test(fontName)) return null;
-  if (parsedFontCache.has(fontName)) {
-    return parsedFontCache.get(fontName) ?? null;
-  }
-  try {
-    const base = fontBaseUrl.endsWith('/') ? fontBaseUrl : `${fontBaseUrl}/`;
-    const res = await fetch(`${base}${fontName}.ttf`);
-    if (!res.ok) {
-      parsedFontCache.set(fontName, null);
-      return null;
+  idbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const request = indexedDB.open(IDB_NAME, 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          const store = db.createObjectStore(IDB_STORE, {keyPath: 'key'});
+          store.createIndex('updatedAt', 'updatedAt', {unique: false});
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => {
+        idbDisabled = true;
+        resolve(null);
+      };
+    } catch {
+      idbDisabled = true;
+      resolve(null);
     }
-    const ab = await res.arrayBuffer();
-    const font = opentype.parse(ab);
-    parsedFontCache.set(fontName, font);
-    return font;
-  } catch {
-    parsedFontCache.set(fontName, null);
-    return null;
+  });
+
+  return idbPromise;
+}
+
+function setMemoryCachedResult(key: string, value: BrowserTikzResult): void {
+  if (memorySvgCache.has(key)) {
+    memorySvgCache.delete(key);
+  }
+  memorySvgCache.set(key, value);
+  if (memorySvgCache.size > MAX_MEMORY_CACHE_ENTRIES) {
+    const oldestKey = memorySvgCache.keys().next().value;
+    if (oldestKey) memorySvgCache.delete(oldestKey);
   }
 }
 
-async function convertTikzTextToPathsInBrowser(
-  svg: string,
-  fontBaseUrl: string
-): Promise<string> {
-  const fontNames = new Set<string>();
-  const textTagRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = textTagRe.exec(svg)) !== null) {
-    const attrs = match[1];
-    const styleAttr = getAttr(attrs, 'style') ?? '';
-    const rawFamily =
-      getAttr(attrs, 'font-family') ??
-      styleAttr.match(/font-family\s*:\s*([^;]+)/i)?.[1];
-    if (!rawFamily) continue;
-    const name = rawFamily.split(',')[0].trim().replace(/^['"]|['"]$/g, '');
-    if (name && /^[a-z0-9_-]+$/i.test(name)) {
-      fontNames.add(name);
+async function readFromIdb(key: string): Promise<BrowserTikzResult | null> {
+  const db = await openTikzCacheDb();
+  if (!db) return null;
+  return new Promise<BrowserTikzResult | null>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => {
+        const record = req.result as StoredCacheRecord | undefined;
+        if (record && typeof record.svg === 'string' && record.svg.includes('<svg')) {
+          resolve({
+            svg: record.svg,
+            warnings: Array.isArray(record.warnings) ? record.warnings : [],
+          });
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
     }
-  }
-
-  if (fontNames.size === 0) return svg;
-
-  await Promise.all(Array.from(fontNames, (name) => loadBrowserFont(name, fontBaseUrl)));
-
-  return svg.replace(/<text\b([^>]*)>([\s\S]*?)<\/text>/gi, (fullMatch, attrs: string, body: string) => {
-    const styleAttr = getAttr(attrs, 'style') ?? '';
-    const rawFamily =
-      getAttr(attrs, 'font-family') ??
-      styleAttr.match(/font-family\s*:\s*([^;]+)/i)?.[1];
-    if (!rawFamily) return fullMatch;
-
-    const fontName = rawFamily.split(',')[0].trim().replace(/^['"]|['"]$/g, '');
-    const font = parsedFontCache.get(fontName);
-    if (!font) return fullMatch;
-
-    const rawSize =
-      getAttr(attrs, 'font-size') ??
-      styleAttr.match(/font-size\s*:\s*([^;]+)/i)?.[1] ??
-      '10';
-    const fontSize = Number.parseFloat(rawSize);
-    if (!Number.isFinite(fontSize) || fontSize <= 0) return fullMatch;
-
-    const x = Number.parseFloat(getAttr(attrs, 'x') ?? '0');
-    const y = Number.parseFloat(getAttr(attrs, 'y') ?? '0');
-    const dx = Number.parseFloat(getAttr(attrs, 'dx') ?? '0');
-    const dy = Number.parseFloat(getAttr(attrs, 'dy') ?? '0');
-    const startX = (Number.isFinite(x) ? x : 0) + (Number.isFinite(dx) ? dx : 0);
-    const startY = (Number.isFinite(y) ? y : 0) + (Number.isFinite(dy) ? dy : 0);
-
-    const text = decodeXmlEntities(body.replace(/<[^>]+>/g, ''));
-    if (!text) return '';
-
-    const pathData = font.getPath(text, startX, startY, fontSize, {kerning: false}).toPathData(3);
-    if (!pathData) return '';
-
-    const outAttrs: string[] = [`d="${pathData}"`];
-    const fill = getAttr(attrs, 'fill') ?? styleAttr.match(/\bfill\s*:\s*([^;]+)/i)?.[1]?.trim();
-    if (fill) outAttrs.push(`fill="${escapeAttr(fill)}"`);
-    const fillOpacity =
-      getAttr(attrs, 'fill-opacity') ??
-      styleAttr.match(/fill-opacity\s*:\s*([^;]+)/i)?.[1]?.trim();
-    if (fillOpacity) outAttrs.push(`fill-opacity="${escapeAttr(fillOpacity)}"`);
-    const opacity =
-      getAttr(attrs, 'opacity') ?? styleAttr.match(/\bopacity\s*:\s*([^;]+)/i)?.[1]?.trim();
-    if (opacity) outAttrs.push(`opacity="${escapeAttr(opacity)}"`);
-    const stroke =
-      getAttr(attrs, 'stroke') ?? styleAttr.match(/\bstroke\s*:\s*([^;]+)/i)?.[1]?.trim();
-    outAttrs.push(`stroke="${escapeAttr(stroke || 'none')}"`);
-    const strokeWidth =
-      getAttr(attrs, 'stroke-width') ??
-      styleAttr.match(/stroke-width\s*:\s*([^;]+)/i)?.[1]?.trim();
-    if (strokeWidth) outAttrs.push(`stroke-width="${escapeAttr(strokeWidth)}"`);
-    const transform = getAttr(attrs, 'transform');
-    if (transform) outAttrs.push(`transform="${escapeAttr(transform)}"`);
-
-    return `<path ${outAttrs.join(' ')}/>`;
   });
 }
 
-function setCachedResult(key: string, value: BrowserTikzResult): void {
-  if (browserSvgCache.has(key)) {
-    browserSvgCache.delete(key);
+async function writeToIdb(key: string, value: BrowserTikzResult): Promise<void> {
+  const db = await openTikzCacheDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const record: StoredCacheRecord = {
+      key,
+      svg: value.svg,
+      warnings: value.warnings,
+      updatedAt: Date.now(),
+    };
+    store.put(record);
+    const countReq = store.count();
+    countReq.onsuccess = () => {
+      const excess = countReq.result - MAX_IDB_CACHE_ENTRIES;
+      if (excess <= 0) return;
+      const idx = store.index('updatedAt');
+      let deleted = 0;
+      idx.openCursor().onsuccess = (evt) => {
+        const cursor = (evt.target as IDBRequest<IDBCursorWithValue | null>).result;
+        if (!cursor || deleted >= excess) return;
+        cursor.delete();
+        deleted += 1;
+        cursor.continue();
+      };
+    };
+  } catch {
+    // Ignore IDB quota/write errors silently
   }
-  browserSvgCache.set(key, value);
-  if (browserSvgCache.size > MAX_CACHE_ENTRIES) {
-    const oldestKey = browserSvgCache.keys().next().value;
-    if (oldestKey) browserSvgCache.delete(oldestKey);
+}
+
+function getCacheKeyForRawSource(rawSource: string): string {
+  return buildCanonicalCompileData(rawSource).cacheKey;
+}
+
+export function getMemoryCachedTikz(rawSource: string): BrowserTikzResult | null {
+  if (!rawSource.trim()) return null;
+  return memorySvgCache.get(getCacheKeyForRawSource(rawSource)) ?? null;
+}
+
+export async function getCachedTikz(rawSource: string): Promise<BrowserTikzResult | null> {
+  if (!rawSource.trim()) return null;
+  const key = getCacheKeyForRawSource(rawSource);
+  const memHit = memorySvgCache.get(key);
+  if (memHit) return memHit;
+  const idbHit = await readFromIdb(key);
+  if (idbHit) {
+    setMemoryCachedResult(key, idbHit);
   }
+  return idbHit;
+}
+
+export function cacheCompiledTikz(rawSource: string, result: BrowserTikzResult): void {
+  if (!rawSource.trim() || !result.svg) return;
+  const key = getCacheKeyForRawSource(rawSource);
+  setMemoryCachedResult(key, result);
+  void writeToIdb(key, result);
+}
+
+function cleanupTaskListeners(task: PoolTask): void {
+  for (const listener of task.listeners) {
+    if (listener.signal && listener.abortHandler) {
+      listener.signal.removeEventListener('abort', listener.abortHandler);
+    }
+  }
+}
+
+function clearSlotTimer(slot: WorkerSlot): void {
+  if (slot.timeoutId !== null) {
+    window.clearTimeout(slot.timeoutId);
+    slot.timeoutId = null;
+  }
+}
+
+function armSlotTimer(slot: WorkerSlot, task: PoolTask): void {
+  clearSlotTimer(slot);
+  slot.timeoutId = window.setTimeout(() => {
+    if (slot.busyTask !== task) return;
+    terminateSlot(
+      slot,
+      `TikZ compilation timed out after ${Math.round(task.timeoutMs / 1000)} seconds. Check for syntax errors or infinite LaTeX loops.`
+    );
+    pumpQueue();
+  }, task.timeoutMs);
+}
+
+function terminateSlot(slot: WorkerSlot, reason: string): void {
+  clearSlotTimer(slot);
+  if (slot.worker) {
+    try {
+      slot.worker.terminate();
+    } catch {
+      // Ignore terminate errors
+    }
+    slot.worker = null;
+  }
+  const activeTask = slot.busyTask;
+  slot.busyTask = null;
+  if (activeTask) {
+    inFlightByKey.delete(activeTask.cacheKey);
+    cleanupTaskListeners(activeTask);
+    const err = new Error(reason);
+    for (const listener of activeTask.listeners) {
+      listener.reject(err);
+    }
+  }
+}
+
+function ensureSlotWorker(slot: WorkerSlot): Worker {
+  if (slot.worker) return slot.worker;
+  if (typeof Worker === 'undefined') {
+    throw new Error('This browser does not support Web Workers for in-browser TeX compilation.');
+  }
+  const worker = new Worker(new URL('./tikz.worker.ts', import.meta.url), {type: 'module'});
+  worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+    const msg = event.data;
+    const task = slot.busyTask;
+    if (!task || task.id !== msg.id) return;
+
+    if (msg.type === 'progress') {
+      task.lastProgressMessage = msg.message;
+      // Heartbeat keeps watchdog alive on legitimate huge 100 KB–500 KB compiles.
+      armSlotTimer(slot, task);
+      for (const listener of task.listeners) {
+        listener.onProgress?.(msg.message);
+      }
+      return;
+    }
+
+    clearSlotTimer(slot);
+    slot.busyTask = null;
+    inFlightByKey.delete(task.cacheKey);
+    cleanupTaskListeners(task);
+
+    if (msg.type === 'result') {
+      const result: BrowserTikzResult = {svg: msg.svg, warnings: task.warnings};
+      setMemoryCachedResult(task.cacheKey, result);
+      void writeToIdb(task.cacheKey, result);
+      for (const listener of task.listeners) {
+        listener.resolve(result);
+      }
+    } else {
+      const err = new Error(msg.error);
+      for (const listener of task.listeners) {
+        listener.reject(err);
+      }
+    }
+
+    pumpQueue();
+  };
+
+  worker.onerror = (event) => {
+    terminateSlot(slot, event.message || 'TeX Web Worker encountered an unexpected error.');
+    pumpQueue();
+  };
+
+  slot.worker = worker;
+  return worker;
+}
+
+function startTaskOnSlot(slot: WorkerSlot, task: PoolTask): void {
+  let worker: Worker;
+  try {
+    worker = ensureSlotWorker(slot);
+  } catch (err) {
+    inFlightByKey.delete(task.cacheKey);
+    cleanupTaskListeners(task);
+    const errorObj = err instanceof Error ? err : new Error('Failed to start TeX Web Worker.');
+    for (const listener of task.listeners) {
+      listener.reject(errorObj);
+    }
+    return;
+  }
+
+  task.running = true;
+  slot.busyTask = task;
+  armSlotTimer(slot, task);
+  for (const listener of task.listeners) {
+    listener.onProgress?.('Compiling LaTeX / TikZ diagram…');
+  }
+  worker.postMessage({
+    id: task.id,
+    fullInput: task.fullInput,
+    texBaseUrl: task.texBaseUrl,
+    fontBaseUrl: task.fontBaseUrl,
+  });
+}
+
+function pumpQueue(): void {
+  if (pendingQueue.length === 0) return;
+
+  // First try any slot that already has an initialized WASM worker to reuse its compiled memory.
+  const idleWarm = workerSlots.find((s) => s.busyTask === null && s.worker !== null);
+  const idleCold = workerSlots.find((s) => s.busyTask === null && s.worker === null);
+  const slot = idleWarm ?? idleCold;
+  if (!slot) return;
+
+  // Pick highest priority queued task ('high' runs before 'low'; newer 'high' runs before stale 'high').
+  let nextIdx = -1;
+  for (let i = 0; i < pendingQueue.length; i++) {
+    if (pendingQueue[i].priority === 'high') {
+      nextIdx = i;
+      break;
+    }
+  }
+  if (nextIdx === -1) nextIdx = 0;
+
+  const [task] = pendingQueue.splice(nextIdx, 1);
+  if (!task || task.listeners.size === 0) {
+    pumpQueue();
+    return;
+  }
+
+  startTaskOnSlot(slot, task);
+
+  // If another task is waiting and we have a 2nd core slot available, pump it in parallel.
+  if (pendingQueue.length > 0 && workerSlots.some((s) => s.busyTask === null)) {
+    pumpQueue();
+  }
+}
+
+function makeAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('Aborted', 'AbortError');
+  }
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function computeTimeoutMs(fullInputLength: number): number {
+  const extraMs = Math.floor(fullInputLength / 2500) * 1000;
+  return Math.min(MAX_COMPILE_TIMEOUT_MS, BASE_COMPILE_TIMEOUT_MS + extraMs);
 }
 
 export async function compileTikzInBrowser(
   rawSource: string,
   options: BrowserTikzOptions = {}
 ): Promise<BrowserTikzResult> {
+  if (options.signal?.aborted) {
+    throw makeAbortError();
+  }
   if (!rawSource.trim()) {
     throw new Error('Please provide non-empty LaTeX/TikZ source code.');
   }
-  if (rawSource.length > MAX_SOURCE_LENGTH) {
-    throw new Error('LaTeX/TikZ source exceeds the 200 KB limit.');
+  if (rawSource.length > MAX_TIKZ_SOURCE_LENGTH) {
+    throw new Error(
+      `LaTeX/TikZ source exceeds the ${Math.round(MAX_TIKZ_SOURCE_LENGTH / 1000)} KB limit.`
+    );
   }
 
   for (const rule of DISALLOWED_TEX_PATTERNS) {
@@ -471,28 +601,122 @@ export async function compileTikzInBrowser(
     }
   }
 
-  const normalized = normalizeTikzSource(rawSource);
-  const fullInput = getTexPreamble(normalized) + normalized.body;
-  const cacheKey = fastHashHex(fullInput);
+  const {fullInput, cacheKey, warnings} = buildCanonicalCompileData(rawSource);
 
-  const cached = browserSvgCache.get(cacheKey);
-  if (cached) {
-    return cached;
+  const memHit = memorySvgCache.get(cacheKey);
+  if (memHit) {
+    return memHit;
+  }
+
+  const idbHit = await readFromIdb(cacheKey);
+  if (options.signal?.aborted) {
+    throw makeAbortError();
+  }
+  if (idbHit) {
+    setMemoryCachedResult(cacheKey, idbHit);
+    return idbHit;
   }
 
   const texBaseUrl = options.texBaseUrl ?? getDefaultTexBaseUrl();
   const fontBaseUrl = options.fontBaseUrl ?? getDefaultFontBaseUrl();
+  const priority = options.priority ?? 'high';
 
-  return enqueueRender(async () => {
-    const hit = browserSvgCache.get(cacheKey);
-    if (hit) return hit;
+  return new Promise<BrowserTikzResult>((resolve, reject) => {
+    let task = inFlightByKey.get(cacheKey);
 
-    options.onProgress?.('Preparing browser TeX worker…');
-    const html = await compileInWorker(fullInput, texBaseUrl, options.onProgress);
-    const rawSvg = extractSvgElement(html);
-    const outlinedSvg = await convertTikzTextToPathsInBrowser(rawSvg, fontBaseUrl);
-    const result: BrowserTikzResult = {svg: outlinedSvg, warnings: normalized.warnings};
-    setCachedResult(cacheKey, result);
-    return result;
+    const listener: PoolTask['listeners'] extends Set<infer T> ? T : never = {
+      resolve,
+      reject,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    };
+
+    if (options.signal) {
+      listener.abortHandler = () => {
+        if (!task) return;
+        task.listeners.delete(listener);
+        // Evict queued (not yet running) tasks immediately when no listeners remain.
+        if (!task.running && task.listeners.size === 0) {
+          const qIdx = pendingQueue.indexOf(task);
+          if (qIdx >= 0) pendingQueue.splice(qIdx, 1);
+          inFlightByKey.delete(task.cacheKey);
+        }
+        reject(makeAbortError());
+      };
+      options.signal.addEventListener('abort', listener.abortHandler, {once: true});
+    }
+
+    if (task) {
+      task.listeners.add(listener);
+      if (priority === 'high' && task.priority !== 'high') {
+        task.priority = 'high';
+      }
+      if (task.lastProgressMessage) {
+        options.onProgress?.(task.lastProgressMessage);
+      }
+      pumpQueue();
+      return;
+    }
+
+    task = {
+      id: nextJobId++,
+      cacheKey,
+      fullInput,
+      warnings,
+      texBaseUrl,
+      fontBaseUrl,
+      priority,
+      timeoutMs: computeTimeoutMs(fullInput.length),
+      listeners: new Set([listener]),
+      running: false,
+    };
+    inFlightByKey.set(cacheKey, task);
+    if (priority === 'high') {
+      // Place newest high-priority click right at the front of the queue.
+      pendingQueue.unshift(task);
+    } else {
+      pendingQueue.push(task);
+    }
+
+    options.onProgress?.(
+      pendingQueue.includes(task) ? 'Queued for browser TeX compilation…' : 'Compiling LaTeX / TikZ diagram…'
+    );
+    pumpQueue();
   });
+}
+
+let prefetchRunId = 0;
+
+export function prefetchTikzDiagrams(sources: string[]): void {
+  if (typeof window === 'undefined' || typeof Worker === 'undefined' || sources.length === 0) {
+    return;
+  }
+
+  const runId = ++prefetchRunId;
+  const uniqueSources: string[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const raw of sources) {
+    const cleaned = unwrapCodeFence(raw).trim();
+    if (!cleaned || cleaned.length > MAX_TIKZ_SOURCE_LENGTH) continue;
+    if (DISALLOWED_TEX_PATTERNS.some((r) => r.pattern.test(cleaned))) continue;
+    const key = getCacheKeyForRawSource(cleaned);
+    if (seenKeys.has(key) || memorySvgCache.has(key) || inFlightByKey.has(key)) continue;
+    seenKeys.add(key);
+    uniqueSources.push(cleaned);
+    if (uniqueSources.length >= 16) break;
+  }
+
+  if (uniqueSources.length === 0) return;
+
+  // Sequentially trickle low-priority cache checks and pre-compilations so we never starve UI clicks.
+  void (async () => {
+    for (const src of uniqueSources) {
+      if (runId !== prefetchRunId) return;
+      const hit = await getCachedTikz(src);
+      if (runId !== prefetchRunId) return;
+      if (hit) continue;
+      await compileTikzInBrowser(src, {priority: 'low'}).catch(() => undefined);
+    }
+  })();
 }

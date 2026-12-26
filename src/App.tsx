@@ -32,6 +32,8 @@ import {PreviewFrame} from './components/PreviewFrame';
 import {PythonDiagramsFrame} from './components/PythonDiagramsFrame';
 import {TikzFrame} from './components/TikzFrame';
 import type {FolderNode, FolderSlideItem, LibraryData, PageKind, PageNode} from './types/library';
+import {prefetchAsyDiagrams, warmAsymptoteEngine} from './utils/browserAsy';
+import {prefetchTikzDiagrams} from './utils/browserTikz';
 import {autoNameFromContent} from './utils/autoName';
 import {
   detectPageKind,
@@ -210,6 +212,38 @@ export default function App() {
     }, 280);
     return () => window.clearTimeout(timer);
   }, [sourceHtml, kind, activePageId, libraryReady]);
+
+  // Background precompile sibling TikZ and Asymptote diagrams in the active folder so switching slides feels instant.
+  useEffect(() => {
+    if (!libraryReady) return;
+    const hasAsyInLibrary = kind === 'asy' || library.pages.some((p) => p.kind === 'asy');
+    const warmTimer = hasAsyInLibrary
+      ? window.setTimeout(() => {
+          warmAsymptoteEngine();
+        }, 1200)
+      : undefined;
+
+    if (folderSlides.length === 0) {
+      return () => {
+        if (warmTimer !== undefined) window.clearTimeout(warmTimer);
+      };
+    }
+
+    const tikzSources = folderSlides.filter((s) => s.kind === 'tikz').map((s) => s.html);
+    const asySources = folderSlides.filter((s) => s.kind === 'asy').map((s) => s.html);
+    const timer =
+      tikzSources.length > 0 || asySources.length > 0
+        ? window.setTimeout(() => {
+            if (tikzSources.length > 0) prefetchTikzDiagrams(tikzSources);
+            if (asySources.length > 0) prefetchAsyDiagrams(asySources);
+          }, 600)
+        : undefined;
+
+    return () => {
+      if (warmTimer !== undefined) window.clearTimeout(warmTimer);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [libraryReady, library.pages, kind, folderSlides]);
 
   useEffect(() => {
     saveMode(mode);

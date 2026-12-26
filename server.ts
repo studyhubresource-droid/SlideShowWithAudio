@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import zlib from 'node:zlib';
 import express, {type Request, type Response} from 'express';
 import tikzjaxPkg from 'node-tikzjax';
 import opentype from 'opentype.js';
@@ -60,7 +61,7 @@ const DISALLOWED_TEX_PATTERNS: Array<{pattern: RegExp; reason: string}> = [
   {pattern: /\\usepackage(?:\[[^\]]*\])?\{[^}]*\bshellesc\b/i, reason: 'The shellesc package is not permitted.'},
 ];
 
-const MAX_SOURCE_LENGTH = 200_000;
+const MAX_SOURCE_LENGTH = 600_000;
 const MAX_CACHE_ENTRIES = 40;
 const svgCache = new Map<string, string>();
 
@@ -199,7 +200,7 @@ function setCachedSvg(key: string, svg: string): void {
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({limit: '300kb'}));
+  app.use(express.json({limit: '1mb'}));
 
   // Local static serving for offline-bundled Asymptote WASM assets and BaKoMa TeX fonts.
   const asyDistDir = path.resolve(__dirname, 'node_modules/asymptote-web/dist');
@@ -327,9 +328,50 @@ async function startServer(): Promise<void> {
     });
   }
 
+  const activeAsyDir = fs.existsSync(builtAsyDir) ? builtAsyDir : asyDistDir;
+  const gzipAssetCache = new Map<string, Buffer>();
+  const getGzipAsset = (filePath: string): Buffer => {
+    const cached = gzipAssetCache.get(filePath);
+    if (cached) return cached;
+    const raw = fs.readFileSync(filePath);
+    const gz = zlib.gzipSync(raw, {level: 6});
+    gzipAssetCache.set(filePath, gz);
+    return gz;
+  };
+
+  app.use('/vendor/asymptote', (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      next();
+      return;
+    }
+    const cleanPath = req.path.replace(/^\/+/, '');
+    if (cleanPath === 'asymptote.wasm' || cleanPath === 'asy.data') {
+      const target = path.join(activeAsyDir, cleanPath);
+      if (fs.existsSync(target) && /\bgzip\b/i.test(String(req.headers['accept-encoding'] ?? ''))) {
+        const gz = getGzipAsset(target);
+        res.setHeader(
+          'Content-Type',
+          cleanPath.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream'
+        );
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.setHeader('Content-Length', String(gz.length));
+        if (req.method === 'HEAD') {
+          res.status(200).end();
+          return;
+        }
+        res.status(200).send(gz);
+        return;
+      }
+    }
+    next();
+  });
+
   app.use(
     '/vendor/asymptote',
-    express.static(fs.existsSync(builtAsyDir) ? builtAsyDir : asyDistDir, {
+    express.static(activeAsyDir, {
+      maxAge: '1h',
       setHeaders(res, filePath) {
         if (filePath.endsWith('.wasm')) {
           res.setHeader('Content-Type', 'application/wasm');
@@ -379,7 +421,7 @@ async function startServer(): Promise<void> {
       return;
     }
     if (rawSource.length > MAX_SOURCE_LENGTH) {
-      res.status(413).json({error: 'LaTeX/TikZ source exceeds the 200 KB limit.'});
+      res.status(413).json({error: 'LaTeX/TikZ source exceeds the 600 KB limit.'});
       return;
     }
 

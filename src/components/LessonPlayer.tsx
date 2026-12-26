@@ -26,6 +26,8 @@ import {PreviewFrame} from './PreviewFrame';
 import {PythonDiagramsFrame} from './PythonDiagramsFrame';
 import {SvgPanZoomCanvas} from './SvgPanZoomCanvas';
 import {TikzFrame} from './TikzFrame';
+import {prefetchAsyDiagrams} from '../utils/browserAsy';
+import {prefetchTikzDiagrams} from '../utils/browserTikz';
 
 type SyncMode = 'voice' | '2' | '3' | '4' | '5' | '6' | '10';
 type StageStyle = 'focus' | 'build';
@@ -320,17 +322,31 @@ export function LessonPlayer({
     }
 
     const preloadTimer = window.setTimeout(() => {
+      const tikzSources: string[] = [];
+      const asySources: string[] = [];
       for (let i = 0; i < slides.length; i += 1) {
         if (renderTokenRef.current !== token) return;
         const slide = slides[i];
-        if (!slide || slide.source.kind !== 'dot') continue;
-        const dot =
-          stageStyle === 'build' && slide.buildDot
-            ? slide.buildDot
-            : slide.focusDot || slide.source.dot;
-        if (!dotSvgCache.has(dot) && !dotErrorCache.has(dot)) {
-          void renderDotSerialized(dot).catch(() => undefined);
+        if (!slide) continue;
+        if (slide.source.kind === 'dot') {
+          const dot =
+            stageStyle === 'build' && slide.buildDot
+              ? slide.buildDot
+              : slide.focusDot || slide.source.dot;
+          if (!dotSvgCache.has(dot) && !dotErrorCache.has(dot)) {
+            void renderDotSerialized(dot).catch(() => undefined);
+          }
+        } else if (slide.source.kind === 'tikz') {
+          tikzSources.push(slide.source.content);
+        } else if (slide.source.kind === 'asy') {
+          asySources.push(slide.source.content);
         }
+      }
+      if (tikzSources.length > 0) {
+        prefetchTikzDiagrams(tikzSources);
+      }
+      if (asySources.length > 0) {
+        prefetchAsyDiagrams(asySources);
       }
     }, 80);
 
