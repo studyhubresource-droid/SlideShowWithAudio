@@ -96,19 +96,37 @@ export function MermaidFrame({
   }, [cleanedSource, reloadKey, onSvgReady]);
 
   if (error) {
+    const isStaleChunk = /dynamically imported module|loading chunk|failed to fetch/i.test(error);
     return (
       <div className="flex items-center justify-center w-full h-full bg-white p-6 overflow-auto">
         <div className="max-w-lg w-full border border-red-200 rounded-lg bg-red-50/70 p-5 text-slate-900">
           <div className="flex items-start gap-2.5">
             <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="min-w-0 flex-1">
-              <h3 className="text-sm font-semibold text-red-900">Mermaid syntax error</h3>
+              <h3 className="text-sm font-semibold text-red-900">
+                {isStaleChunk ? 'Diagram module failed to load' : 'Mermaid syntax error'}
+              </h3>
               <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-xs leading-5 text-red-800">
                 {error}
               </pre>
-              <p className="mt-3 text-xs text-slate-600">
-                Switch to Split or Edit mode to fix the diagram syntax, or verify the page type is set to Mermaid.
-              </p>
+              {isStaleChunk ? (
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                  >
+                    Reload page
+                  </button>
+                  <span className="text-xs text-slate-600">
+                    A stale cached module hash caused this — reloading refreshes it.
+                  </span>
+                </div>
+              ) : (
+                <p className="mt-3 text-xs text-slate-600">
+                  Switch to Split or Edit mode to fix the diagram syntax, or verify the page type is set to Mermaid.
+                </p>
+              )}
             </div>
           </div>
         </div>

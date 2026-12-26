@@ -1,7 +1,8 @@
 import {useEffect, useMemo, useState} from 'react';
 import {AlertCircle, Loader2} from 'lucide-react';
 import {epsToSvg} from 'asymptote-web';
-import {unwrapMarkdownFence} from '../utils/html';
+import {looksLikeMermaid, unwrapMarkdownFence} from '../utils/html';
+import {MermaidFrame} from './MermaidFrame';
 import {PreviewFrame} from './PreviewFrame';
 import {SvgPanZoomCanvas} from './SvgPanZoomCanvas';
 
@@ -613,6 +614,7 @@ export function AsymptoteFrame({
   const [status, setStatus] = useState<'idle' | 'loading-engine' | 'compiling'>('idle');
 
   const cleanedSource = useMemo(() => unwrapMarkdownFence(source).trim(), [source]);
+  const isMisTaggedMermaid = useMemo(() => looksLikeMermaid(cleanedSource), [cleanedSource]);
   const wants3D = useMemo(() => isLikely3DAsy(cleanedSource), [cleanedSource]);
   const fontCssUrl = useMemo(
     () => (typeof window === 'undefined' ? undefined : new URL('vendor/tikz-fonts/fonts.css', document.baseURI).href),
@@ -622,13 +624,13 @@ export function AsymptoteFrame({
   useEffect(() => {
     let cancelled = false;
 
-    if (!cleanedSource) {
+    if (!cleanedSource || isMisTaggedMermaid) {
       setSvg(null);
       setWebglHtml(null);
       setWarnings([]);
       setError(null);
       setStatus('idle');
-      onSvgReady?.(null);
+      if (!cleanedSource) onSvgReady?.(null);
       return;
     }
 
@@ -690,7 +692,20 @@ export function AsymptoteFrame({
     return () => {
       cancelled = true;
     };
-  }, [cleanedSource, wants3D, reloadKey, onSvgReady]);
+  }, [cleanedSource, isMisTaggedMermaid, wants3D, reloadKey, onSvgReady]);
+
+  if (isMisTaggedMermaid) {
+    return (
+      <MermaidFrame
+        source={cleanedSource}
+        reloadKey={reloadKey}
+        title={title}
+        controlsHidden={controlsHidden}
+        onSvgReady={onSvgReady}
+        onStageClick={onStageClick}
+      />
+    );
+  }
 
   if (error) {
     return (

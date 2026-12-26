@@ -166,12 +166,13 @@ export function looksLikeAsy(raw: string): boolean {
   if (lang && (lang === 'html' || lang === 'htm' || NON_HTML_LANGS.has(lang))) {
     return false;
   }
-  // Avoid mistaking HTML, LaTeX, PlantUML, or Python diagrams for Asymptote
+  // Avoid mistaking HTML, LaTeX, PlantUML, Python diagrams, or Mermaid for Asymptote
   if (
     HTML_MARKER_REGEX.test(content) ||
     TIKZ_MARKER_REGEX.test(content) ||
     PLANTUML_MARKER_REGEX.test(content) ||
-    PYTHON_DIAGRAMS_REGEX.test(content)
+    PYTHON_DIAGRAMS_REGEX.test(content) ||
+    looksLikeMermaid(raw)
   ) {
     return false;
   }
@@ -221,8 +222,8 @@ export function detectPageKind(raw: string, filename?: string): PageKind {
   if (looksLikePlantUml(raw)) return 'plantuml';
   if (looksLikePythonDiagrams(raw)) return 'diagrams';
   if (looksLikeTikz(raw)) return 'tikz';
-  if (looksLikeAsy(raw)) return 'asy';
   if (looksLikeMermaid(raw)) return 'mermaid';
+  if (looksLikeAsy(raw)) return 'asy';
   return 'html';
 }
 

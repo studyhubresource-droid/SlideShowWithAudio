@@ -1,5 +1,5 @@
 import type {FolderSlideItem, PageKind} from '../types/library';
-import {detectPageKind, unwrapMarkdownFence} from './html';
+import {detectPageKind, looksLikeMermaid, unwrapMarkdownFence} from './html';
 import {
   buildProgressiveDiagramStages,
   type ProgressiveDiagramStage,
@@ -27,6 +27,10 @@ export interface LessonSlide {
   /** Optional alternate DOT for progressive Python `diagrams` Build vs Focus switching. */
   focusDot?: string;
   buildDot?: string;
+  /** How this slide was paired with a voiceover segment (used by Folder Slides checklist). */
+  matchMode?: 'title' | 'order' | 'none';
+  voiceSegmentIndex?: number;
+  voiceSegmentTitle?: string | null;
 }
 
 export interface ParsedLesson {
@@ -70,6 +74,57 @@ function cleanSpokenText(raw: string): string {
 export interface VoiceoverSegment {
   title: string | null;
   text: string;
+}
+
+/**
+ * Detects leftover placeholder lines created by the old removed "Create Voiceover" button
+ * (e.g. "Narration for Currentmirror...").
+ */
+export function isPlaceholderNarration(text: string): boolean {
+  const trimmed = text.trim();
+  return /^narration for\s+.{1,160}\.{3}$/i.test(trimmed);
+}
+
+/**
+ * Removes leftover "Narration for ......" placeholder blocks from a raw voiceover script
+ * while keeping any real narration blocks intact.
+ */
+export function stripPlaceholderVoiceoverSegments(rawVoiceover: string): string {
+  const normalized = rawVoiceover.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const trimmed = normalized.trim();
+  if (!trimmed) return '';
+
+  const isDashDelimited = /^\s*(?:---+|===+)\s*$/m.test(trimmed);
+  if (isDashDelimited) {
+    const blocks = trimmed.split(/^\s*(?:---+|===+)\s*$/m);
+    const kept: string[] = [];
+    for (const block of blocks) {
+      const parsed = parseVoiceoverBlock(block);
+      if (parsed && !isPlaceholderNarration(parsed.text)) {
+        kept.push(block.trim());
+      }
+    }
+    return kept.join('\n\n---\n\n');
+  }
+
+  const allSegments = splitVoiceoverSegments(trimmed);
+  const blocks = trimmed.split(/\n{2,}/);
+  // If blank-line blocks align cleanly with parsed segments, preserve exact original formatting
+  if (blocks.length === allSegments.length) {
+    const kept: string[] = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      if (!isPlaceholderNarration(allSegments[i].text)) {
+        kept.push(blocks[i].trim());
+      }
+    }
+    return kept.join('\n\n');
+  }
+
+  // Otherwise reconstruct from header-parsed segments excluding placeholders
+  return allSegments
+    .filter((seg) => !isPlaceholderNarration(seg.text))
+    .map((seg, idx) => (seg.title ? `Slide ${idx + 1}: ${seg.title}\n${seg.text}` : seg.text))
+    .join('\n\n');
 }
 
 /**
@@ -517,18 +572,96 @@ export function parseLesson(
 
     if (chosen.length > 0) {
       const slides: LessonSlide[] = [];
+      const claimedSegmentIndices = new Set<number>();
+      const matchedVoiceIndex = new Array<number>(chosen.length).fill(-1);
+      const matchModes = new Array<'title' | 'order' | 'none'>(chosen.length).fill('none');
+
+      // First pass: exact normalized title matches (prefer real narration over placeholder text)
+      for (let i = 0; i < chosen.length; i += 1) {
+        const normSlideName = normalizeMatchName(chosen[i].name);
+        if (!normSlideName) continue;
+        const exactRealIdx = voiceSegments.findIndex(
+          (s, segIdx) =>
+            !claimedSegmentIndices.has(segIdx) &&
+            s.title &&
+            normalizeMatchName(s.title) === normSlideName &&
+            !isPlaceholderNarration(s.text)
+        );
+        const exactIdx =
+          exactRealIdx !== -1
+            ? exactRealIdx
+            : voiceSegments.findIndex(
+                (s, segIdx) =>
+                  !claimedSegmentIndices.has(segIdx) &&
+                  s.title &&
+                  normalizeMatchName(s.title) === normSlideName
+              );
+        if (exactIdx !== -1) {
+          matchedVoiceIndex[i] = exactIdx;
+          matchModes[i] = 'title';
+          claimedSegmentIndices.add(exactIdx);
+        }
+      }
+
+      // Second pass: substring title matches for unmatched slides (prefer real narration over placeholder text)
+      for (let i = 0; i < chosen.length; i += 1) {
+        if (matchedVoiceIndex[i] !== -1) continue;
+        const normSlideName = normalizeMatchName(chosen[i].name);
+        if (normSlideName.length < 3) continue;
+        const matchesFuzzy = (s: VoiceoverSegment, segIdx: number) => {
+          if (claimedSegmentIndices.has(segIdx) || !s.title) return false;
+          const normSeg = normalizeMatchName(s.title);
+          return (
+            normSeg.length >= 3 &&
+            (normSeg.includes(normSlideName) || normSlideName.includes(normSeg))
+          );
+        };
+        const fuzzyRealIdx = voiceSegments.findIndex(
+          (s, segIdx) => matchesFuzzy(s, segIdx) && !isPlaceholderNarration(s.text)
+        );
+        const fuzzyIdx =
+          fuzzyRealIdx !== -1 ? fuzzyRealIdx : voiceSegments.findIndex(matchesFuzzy);
+        if (fuzzyIdx !== -1) {
+          matchedVoiceIndex[i] = fuzzyIdx;
+          matchModes[i] = 'title';
+          claimedSegmentIndices.add(fuzzyIdx);
+        }
+      }
+
+      // Third pass: pair any remaining unmatched slides in order with unclaimed real narration segments
+      // (fixes scripts like "Slide 1: Clients & API Gateway" paired with generic filenames like "Flowchart Diagram")
+      const unclaimedRealIndices: number[] = [];
+      for (let segIdx = 0; segIdx < voiceSegments.length; segIdx += 1) {
+        if (!claimedSegmentIndices.has(segIdx) && !isPlaceholderNarration(voiceSegments[segIdx].text)) {
+          unclaimedRealIndices.push(segIdx);
+        }
+      }
+      let nextRealCursor = 0;
+      for (let i = 0; i < chosen.length && nextRealCursor < unclaimedRealIndices.length; i += 1) {
+        if (matchedVoiceIndex[i] !== -1) continue;
+        const segIdx = unclaimedRealIndices[nextRealCursor++];
+        matchedVoiceIndex[i] = segIdx;
+        matchModes[i] = 'order';
+        claimedSegmentIndices.add(segIdx);
+      }
+
       for (let i = 0; i < chosen.length; i += 1) {
         const slide = chosen[i];
-        const normSlideName = normalizeMatchName(slide.name);
-        const titleMatch = voiceSegments.find(
-          (s) => s.title && normalizeMatchName(s.title) === normSlideName
-        );
-        const indexMatch = voiceSegments[i];
-        const narration = titleMatch?.text ?? indexMatch?.text ?? '';
+        const segIdx = matchedVoiceIndex[i];
+        const seg = segIdx !== -1 ? voiceSegments[segIdx] : undefined;
+        const narration = seg?.text ?? '';
 
         const unwrapped = unwrapMarkdownFence(slide.html).trim();
         const isDot = looksLikeGraphvizDot(unwrapped);
-        const slideKind = slide.kind || detectPageKind(unwrapped);
+        const detectedKind = detectPageKind(unwrapped);
+        const slideKind =
+          detectedKind === 'diagrams' ||
+          detectedKind === 'plantuml' ||
+          detectedKind === 'mermaid'
+            ? detectedKind
+            : slide.kind === 'asy' && looksLikeMermaid(unwrapped)
+              ? 'mermaid'
+              : slide.kind || detectedKind;
 
         slides.push({
           id: slide.id || `folder-${i}`,
@@ -538,6 +671,9 @@ export function parseLesson(
           source: isDot
             ? {kind: 'dot', dot: unwrapped, mode: 'static'}
             : {kind: slideKind, content: unwrapped},
+          matchMode: segIdx !== -1 ? matchModes[i] : 'none',
+          voiceSegmentIndex: segIdx !== -1 ? segIdx : undefined,
+          voiceSegmentTitle: seg?.title ?? null,
         });
       }
 

@@ -395,7 +395,11 @@ export interface ProgressiveDiagramResult {
 }
 
 function parsePythonDiagramModel(rawSource: string): ParsedDiagramModel {
-  const lines = buildLogicalLines(rawSource);
+  const normalizedSource = rawSource.replace(
+    /^[^\n]*?(?=from\s+diagrams(?:\.[a-zA-Z_]\w*)*\s+import\b)/,
+    ''
+  );
+  const lines = buildLogicalLines(normalizedSource);
 
   const importedClassCategory = new Map<string, string>();
   const dictVars = new Map<string, Record<string, string>>();

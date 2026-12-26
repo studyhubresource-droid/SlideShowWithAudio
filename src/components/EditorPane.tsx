@@ -39,11 +39,13 @@ import {
 } from '../utils/html';
 import {
   formatFolderSlideDirective,
+  isPlaceholderNarration,
   normalizeMatchName,
   packLessonContent,
   parseFolderSlideSelection,
   parseLesson,
   splitVoiceoverSegments,
+  stripPlaceholderVoiceoverSegments,
   unpackLessonContent,
 } from '../utils/lessonParser';
 
@@ -186,11 +188,23 @@ export function EditorPane({
     return matched;
   }, [hasFolderSlides, folderSlides, folderSelection]);
 
-  // Voiceover segments for link badges
+  // Voiceover segments for link badges & placeholder detection
   const voiceSegments = useMemo(
     () => (lessonParts ? splitVoiceoverSegments(lessonParts.voiceover) : []),
     [lessonParts]
   );
+
+  const placeholderCount = useMemo(
+    () => voiceSegments.filter((seg) => isPlaceholderNarration(seg.text)).length,
+    [voiceSegments]
+  );
+
+  const handleRemovePlaceholders = () => {
+    if (!lessonParts) return;
+    const cleaned = stripPlaceholderVoiceoverSegments(lessonParts.voiceover);
+    onChange(packLessonContent(lessonParts.visuals, cleaned));
+    flashNotice(`Removed ${placeholderCount} placeholder line${placeholderCount === 1 ? '' : 's'}`);
+  };
 
   const displayedValue =
     isLesson && lessonParts
@@ -275,15 +289,6 @@ export function EditorPane({
   const handleSelectNone = () => {
     handleLessonPartChange('@slides: none');
     flashNotice('Deselected all slides');
-  };
-
-  const handleInsertSlideHeader = (slideName: string) => {
-    if (!lessonParts) return;
-    const header = `\n\nSlide: ${slideName}\nExplain ${slideName}...`;
-    const newVoice = `${lessonParts.voiceover.trimEnd()}${header}`;
-    const packed = packLessonContent(lessonParts.visuals, newVoice);
-    onChange(packed);
-    flashNotice(`Inserted header for "${slideName}"`);
   };
 
   const applyPastedOrLoadedText = (raw: string, filename?: string, forceRender = false) => {
@@ -666,35 +671,6 @@ export function EditorPane({
             </div>
           )}
 
-          {/* Voiceover helper bar */}
-          {isLesson && lessonTab === 'voiceover' && hasFolderSlides && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-slate-50 border-b border-slate-200 text-xs shrink-0">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="text-[11px] text-slate-500 font-medium">Insert Slide Header:</span>
-                <select
-                  aria-label="Insert slide header into voiceover"
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      handleInsertSlideHeader(e.target.value);
-                      e.target.value = '';
-                    }
-                  }}
-                  className="bg-white border border-slate-300 rounded px-2 py-0.5 text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-900 max-w-[190px] truncate"
-                  defaultValue=""
-                >
-                  <option value="" disabled>
-                    + Choose Slide...
-                  </option>
-                  {folderSlides.map((slide) => (
-                    <option key={slide.id} value={slide.name}>
-                      {slide.name} ({slide.kind || 'html'})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          )}
-
           {/* Slides View: Folder Slides Manager OR Custom Raw Code */}
           {isLesson && lessonTab === 'slides' && hasFolderSlides && !isEffectiveCustomScript ? (
             <div className="flex flex-col w-full h-full bg-slate-50 overflow-hidden">
@@ -742,14 +718,44 @@ export function EditorPane({
               </div>
 
               {/* Shared Slides Checklist */}
+              {placeholderCount > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-amber-50 border-b border-amber-200 text-xs text-amber-900 shrink-0">
+                  <span>
+                    {placeholderCount === voiceSegments.length
+                      ? `All ${placeholderCount} saved voiceover entries are leftover "Narration for ..." placeholders. Remove them and paste your real script.`
+                      : `${placeholderCount} leftover "Narration for ..." placeholder line${placeholderCount === 1 ? '' : 's'} found in this lesson.`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleRemovePlaceholders}
+                    className="px-2.5 py-1 text-[11px] font-semibold rounded bg-amber-900 text-white hover:bg-amber-800 transition-colors shrink-0"
+                  >
+                    Remove placeholders
+                  </button>
+                </div>
+              )}
+
               <div className="flex-1 overflow-auto p-3 sm:p-4 space-y-2">
                 {folderSlides.map((slide, idx) => {
                   const isChecked = currentSelectedIds.includes(slide.id);
                   const selectedOrder = isChecked ? currentSelectedIds.indexOf(slide.id) + 1 : null;
-                  const normName = normalizeMatchName(slide.name);
-                  const matchedSeg = voiceSegments.find(
-                    (s) => s.title && normalizeMatchName(s.title) === normName
-                  );
+                  const parsedSlide = isChecked
+                    ? parsedCurrentLesson?.slides.find((ps) => ps.id === slide.id)
+                    : undefined;
+                  const pairedNarration = parsedSlide?.narration?.trim() ?? '';
+                  const isPlaceholderMatch =
+                    Boolean(pairedNarration) && isPlaceholderNarration(pairedNarration);
+                  const matchMode = parsedSlide?.matchMode ?? 'none';
+                  const segNumber =
+                    typeof parsedSlide?.voiceSegmentIndex === 'number'
+                      ? parsedSlide.voiceSegmentIndex + 1
+                      : null;
+                  const segTitle = parsedSlide?.voiceSegmentTitle ?? null;
+                  const previewText = segTitle
+                    ? segTitle
+                    : pairedNarration.length > 52
+                      ? `${pairedNarration.slice(0, 52)}…`
+                      : pairedNarration;
 
                   return (
                     <div
@@ -797,15 +803,38 @@ export function EditorPane({
                           >
                             {slide.name}
                           </label>
-                          <div className="flex items-center gap-1.5 mt-0.5">
-                            {matchedSeg ? (
-                              <span className="inline-flex items-center gap-1 text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded font-medium">
-                                <Check className="w-2.5 h-2.5 text-emerald-600" aria-hidden="true" />
-                                <span>Voiceover matched</span>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5 min-w-0">
+                            {!isChecked ? (
+                              <span className="text-[10px] text-slate-400">Excluded from lesson</span>
+                            ) : pairedNarration && !isPlaceholderMatch ? (
+                              <>
+                                <span
+                                  className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.2 rounded font-medium border shrink-0 ${
+                                    matchMode === 'title'
+                                      ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                                      : 'text-sky-700 bg-sky-50 border-sky-200'
+                                  }`}
+                                >
+                                  <Check className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                  <span>
+                                    {matchMode === 'title'
+                                      ? 'Voiceover matched'
+                                      : `Voiceover #${segNumber ?? selectedOrder}`}
+                                  </span>
+                                </span>
+                                {previewText && (
+                                  <span className="text-[10px] text-slate-500 truncate max-w-[260px]">
+                                    {previewText}
+                                  </span>
+                                )}
+                              </>
+                            ) : isPlaceholderMatch ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded font-medium">
+                                <span>Placeholder text only</span>
                               </span>
                             ) : (
                               <span className="text-[10px] text-slate-400">
-                                Sequential timing (default hold)
+                                No voiceover (3s hold)
                               </span>
                             )}
                           </div>
@@ -874,6 +903,23 @@ export function EditorPane({
                       <span>Revert to Folder Slides ({folderSlides.length})</span>
                     </button>
                   )}
+                </div>
+              )}
+
+              {isLesson && lessonTab === 'voiceover' && placeholderCount > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-amber-50 border-b border-amber-200 text-xs text-amber-900 shrink-0">
+                  <span>
+                    {placeholderCount === voiceSegments.length
+                      ? `All ${placeholderCount} entries are leftover "Narration for ..." placeholders. Remove them and paste your real narration.`
+                      : `${placeholderCount} leftover "Narration for ..." placeholder line${placeholderCount === 1 ? '' : 's'} found.`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleRemovePlaceholders}
+                    className="px-2.5 py-1 text-[11px] font-semibold rounded bg-amber-900 text-white hover:bg-amber-800 transition-colors shrink-0"
+                  >
+                    Remove placeholders
+                  </button>
                 </div>
               )}
 

@@ -1,6 +1,15 @@
 import {useEffect, useMemo, useState} from 'react';
 import {AlertCircle, Loader2} from 'lucide-react';
-import {unwrapMarkdownFence} from '../utils/html';
+import {
+  looksLikeMermaid,
+  looksLikePlantUml,
+  looksLikePythonDiagrams,
+  looksLikeTikz,
+  unwrapMarkdownFence,
+} from '../utils/html';
+import {MermaidFrame} from './MermaidFrame';
+import {PlantUmlFrame} from './PlantUmlFrame';
+import {PythonDiagramsFrame} from './PythonDiagramsFrame';
 import {SvgPanZoomCanvas} from './SvgPanZoomCanvas';
 
 const tikzClientCache = new Map<string, {svg: string; warnings: string[]}>();
@@ -28,12 +37,20 @@ export function TikzFrame({
   const [loading, setLoading] = useState(false);
 
   const cleanedSource = useMemo(() => unwrapMarkdownFence(source).trim(), [source]);
+  const misTaggedKind = useMemo<'diagrams' | 'mermaid' | 'plantuml' | null>(() => {
+    if (!cleanedSource || looksLikeTikz(cleanedSource)) return null;
+    if (looksLikePythonDiagrams(cleanedSource)) return 'diagrams';
+    if (looksLikePlantUml(cleanedSource)) return 'plantuml';
+    if (looksLikeMermaid(cleanedSource)) return 'mermaid';
+    return null;
+  }, [cleanedSource]);
   const fontCssUrl = useMemo(() => {
     if (typeof window === 'undefined') return undefined;
     return new URL('vendor/tikz-fonts/fonts.css', document.baseURI).href;
   }, []);
 
   useEffect(() => {
+    if (misTaggedKind) return;
     let cancelled = false;
     const controller = new AbortController();
 
@@ -104,7 +121,44 @@ export function TikzFrame({
       cancelled = true;
       controller.abort();
     };
-  }, [cleanedSource, reloadKey, onSvgReady]);
+  }, [cleanedSource, misTaggedKind, reloadKey, onSvgReady]);
+
+  if (misTaggedKind === 'diagrams') {
+    return (
+      <PythonDiagramsFrame
+        source={cleanedSource}
+        reloadKey={reloadKey}
+        title={title}
+        controlsHidden={controlsHidden}
+        onSvgReady={onSvgReady}
+        onStageClick={onStageClick}
+      />
+    );
+  }
+  if (misTaggedKind === 'plantuml') {
+    return (
+      <PlantUmlFrame
+        source={cleanedSource}
+        reloadKey={reloadKey}
+        title={title}
+        controlsHidden={controlsHidden}
+        onSvgReady={onSvgReady}
+        onStageClick={onStageClick}
+      />
+    );
+  }
+  if (misTaggedKind === 'mermaid') {
+    return (
+      <MermaidFrame
+        source={cleanedSource}
+        reloadKey={reloadKey}
+        title={title}
+        controlsHidden={controlsHidden}
+        onSvgReady={onSvgReady}
+        onStageClick={onStageClick}
+      />
+    );
+  }
 
   if (error) {
     return (

@@ -138,11 +138,14 @@ export function LessonPlayer({
 
   const playTokenRef = useRef(0);
   const renderTokenRef = useRef(0);
+  const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const speakDelayTimerRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
   const onSvgReadyRef = useRef(onSvgReady);
+  const slideKeyRef = useRef<string>('');
+  const readyFallbackRef = useRef<number | null>(null);
 
   voicesRef.current = voices;
   onSvgReadyRef.current = onSvgReady;
@@ -161,6 +164,7 @@ export function LessonPlayer({
       window.cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    activeUtteranceRef.current = null;
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -248,6 +252,20 @@ export function LessonPlayer({
   const currentSlideNarration = currentSlide?.narration ?? '';
   const currentSlideKind = currentSlide?.source.kind ?? 'html';
   const slideKey = `${currentSlideId}:${stageStyle}`;
+  slideKeyRef.current = slideKey;
+
+  const makeChildSvgReadyHandler = useCallback((expectedKey: string) => {
+    return (svg: string | null) => {
+      if (slideKeyRef.current !== expectedKey) return;
+      setReadySlideKey(expectedKey);
+      onSvgReadyRef.current?.(svg);
+    };
+  }, []);
+
+  const handleChildSvgReady = useMemo(
+    () => makeChildSvgReadyHandler(slideKey),
+    [makeChildSvgReadyHandler, slideKey]
+  );
 
   const activeDot = useMemo(() => {
     if (!currentSlide) return null;
@@ -342,7 +360,27 @@ export function LessonPlayer({
     return elapsed;
   }, [slideDurations, currentIndex, progress]);
 
-  const isVisualReady = currentSlideKind !== 'dot' || readySlideKey === slideKey;
+  const needsRenderReady = currentSlideKind !== 'html';
+  const isVisualReady = !needsRenderReady || readySlideKey === slideKey;
+
+  // Never let playback stall indefinitely if a slow/failed frame doesn't report ready within 6s
+  useEffect(() => {
+    if (readyFallbackRef.current !== null) {
+      window.clearTimeout(readyFallbackRef.current);
+      readyFallbackRef.current = null;
+    }
+    if (!isPlaying || !needsRenderReady || readySlideKey === slideKey) return;
+    const expectedKey = slideKey;
+    readyFallbackRef.current = window.setTimeout(() => {
+      setReadySlideKey((curr) => (curr === expectedKey ? curr : expectedKey));
+    }, 6000);
+    return () => {
+      if (readyFallbackRef.current !== null) {
+        window.clearTimeout(readyFallbackRef.current);
+        readyFallbackRef.current = null;
+      }
+    };
+  }, [isPlaying, needsRenderReady, readySlideKey, slideKey]);
 
   /**
    * Universal seek function:
@@ -412,6 +450,7 @@ export function LessonPlayer({
     };
 
     const startProgressLoop = (durationMs: number) => {
+      stopProgressLoop();
       startedAt = performance.now();
       const tick = (now: number) => {
         if (playTokenRef.current !== token || boundarySeen) return;
@@ -448,11 +487,12 @@ export function LessonPlayer({
       return;
     }
 
-    // Wait 70ms after cancel() so browser cleanly flushes prior utterance
+    // Wait 120ms after cancel() so Chrome/Edge cleanly flushes prior utterance
     speakDelayTimerRef.current = window.setTimeout(() => {
       if (playTokenRef.current !== token) return;
       try {
         const utterance = new SpeechSynthesisUtterance(remainingText);
+        activeUtteranceRef.current = utterance;
         utterance.rate = speed;
         const chosen = voicesRef.current.find((v) => v.voiceURI === selectedVoiceUri);
         if (chosen) utterance.voice = chosen;
@@ -461,6 +501,7 @@ export function LessonPlayer({
         const finish = () => {
           if (settled || playTokenRef.current !== token) return;
           settled = true;
+          activeUtteranceRef.current = null;
           stopProgressLoop();
           if (timerRef.current !== null) {
             window.clearTimeout(timerRef.current);
@@ -478,7 +519,6 @@ export function LessonPlayer({
 
         utterance.onstart = () => {
           if (playTokenRef.current !== token) return;
-          startedAt = performance.now();
           if (!boundarySeen) startProgressLoop(remainingMs);
         };
 
@@ -504,10 +544,11 @@ export function LessonPlayer({
         window.speechSynthesis.speak(utterance);
         startProgressLoop(remainingMs);
       } catch {
+        activeUtteranceRef.current = null;
         startProgressLoop(remainingMs);
         timerRef.current = window.setTimeout(advance, remainingMs);
       }
-    }, 70);
+    }, 120);
 
     return () => {
       stopSpeechAndTimers();
@@ -570,19 +611,6 @@ export function LessonPlayer({
     [isPlaying, seekTo]
   );
 
-  // Direct segment click handler (intra-segment precision)
-  const handleSegmentClick = useCallback(
-    (idx: number, event: React.MouseEvent<HTMLButtonElement>) => {
-      event.stopPropagation();
-      const rect = event.currentTarget.getBoundingClientRect();
-      const clickX = event.clientX - rect.left;
-      const pct = rect.width > 0 ? clickX / rect.width : 0;
-      const clampedPct = Math.max(0, Math.min(0.99, pct));
-      seekTo(idx, clampedPct, true);
-    },
-    [seekTo]
-  );
-
   // Timeline scrubbing target calculator
   const getTimelineTarget = useCallback(
     (clientX: number): {index: number; progress: number} | null => {
@@ -615,10 +643,12 @@ export function LessonPlayer({
       setIsScrubbing(true);
       const target = getTimelineTarget(event.clientX);
       if (target) {
-        seekTo(target.index, target.progress, true);
+        stopSpeechAndTimers();
+        setCurrentIndex(target.index);
+        setProgress(target.progress);
       }
     },
-    [getTimelineTarget, seekTo]
+    [getTimelineTarget, stopSpeechAndTimers]
   );
 
   const handleTimelinePointerMove = useCallback(
@@ -765,50 +795,60 @@ export function LessonPlayer({
       case 'mermaid':
         return (
           <MermaidFrame
+            key={slideKey}
             source={slideContent}
             reloadKey={reloadKey}
             title={currentSlide.title}
             controlsHidden={controlsHidden}
+            onSvgReady={handleChildSvgReady}
             onStageClick={handleStageClick}
           />
         );
       case 'asy':
         return (
           <AsymptoteFrame
+            key={slideKey}
             source={slideContent}
             reloadKey={reloadKey}
             title={currentSlide.title}
             controlsHidden={controlsHidden}
+            onSvgReady={handleChildSvgReady}
             onStageClick={handleStageClick}
           />
         );
       case 'tikz':
         return (
           <TikzFrame
+            key={slideKey}
             source={slideContent}
             reloadKey={reloadKey}
             title={currentSlide.title}
             controlsHidden={controlsHidden}
+            onSvgReady={handleChildSvgReady}
             onStageClick={handleStageClick}
           />
         );
       case 'plantuml':
         return (
           <PlantUmlFrame
+            key={slideKey}
             source={slideContent}
             reloadKey={reloadKey}
             title={currentSlide.title}
             controlsHidden={controlsHidden}
+            onSvgReady={handleChildSvgReady}
             onStageClick={handleStageClick}
           />
         );
       case 'diagrams':
         return (
           <PythonDiagramsFrame
+            key={slideKey}
             source={slideContent}
             reloadKey={reloadKey}
             title={currentSlide.title}
             controlsHidden={controlsHidden}
+            onSvgReady={handleChildSvgReady}
             onStageClick={handleStageClick}
           />
         );
@@ -816,6 +856,7 @@ export function LessonPlayer({
         return (
           <div onClick={handleStageClick} className="w-full h-full cursor-pointer">
             <PreviewFrame
+              key={slideKey}
               html={slideContent}
               reloadKey={reloadKey}
               title={currentSlide.title}
@@ -937,7 +978,12 @@ export function LessonPlayer({
                   role="tab"
                   aria-selected={isCurrent}
                   title={`${idx + 1}. ${slide.title}`}
-                  onClick={(e) => handleSegmentClick(idx, e)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      seekTo(idx, 0, true);
+                    }
+                  }}
                   className="group/seg relative flex-1 h-7 flex items-center cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 rounded-sm"
                 >
                   <span className="relative block w-full h-1.5 sm:h-2 rounded-full bg-white/20 overflow-hidden group-hover/seg:h-2.5 transition-all">

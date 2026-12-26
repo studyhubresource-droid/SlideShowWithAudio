@@ -1,0 +1,551 @@
+# splitwise_lld.py
+from __future__ import annotations
+
+import copy
+import heapq
+import uuid
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from enum import Enum
+from typing import Dict, List, Optional, Tuple
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Domain Enums & Errors
+# ─────────────────────────────────────────────────────────────────────────────
+class SplitType(Enum):
+    EQUAL = "EQUAL"
+    EXACT = "EXACT"
+    PERCENT = "PERCENT"
+    SHARES = "SHARES"
+
+
+class ExpenseStatus(Enum):
+    ACTIVE = "ACTIVE"
+    DELETED = "DELETED"
+
+
+class ValidationError(Exception):
+    pass
+
+
+class OptimisticLockError(Exception):
+    pass
+
+
+class InvariantViolationError(Exception):
+    pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. Helpers (Money Formatting & Canonical Ordering)
+# ─────────────────────────────────────────────────────────────────────────────
+CURRENCY_META = {"INR": ("₹", 2), "USD": ("$", 2), "JPY": ("¥", 0)}
+
+
+def fmt_money(minor: int, currency: str) -> str:
+    symbol, exp = CURRENCY_META.get(currency, (currency + " ", 2))
+    sign = "-" if minor < 0 else ""
+    val = abs(minor)
+    if exp == 0:
+        return f"{sign}{symbol}{val}"
+    scale = 10 ** exp
+    return f"{sign}{symbol}{val // scale}.{val % scale:0{exp}d}"
+
+
+def canonical_pair(u1: str, u2: str) -> Tuple[str, str]:
+    return (u1, u2) if u1 < u2 else (u2, u1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. Core Entities (Mirroring DB Tables)
+# ─────────────────────────────────────────────────────────────────────────────
+@dataclass
+class Expense:
+    id: str
+    group_id: Optional[str]
+    description: str
+    total_amount_minor: int
+    currency: str
+    split_type: SplitType
+    payers: Dict[str, int]        # expense_payers rows: user_id -> paid_minor
+    splits: Dict[str, int]        # expense_splits rows: user_id -> owed_minor
+    created_by: str
+    version: int = 1
+    status: ExpenseStatus = ExpenseStatus.ACTIVE
+    deleted_at: Optional[str] = None
+
+
+@dataclass
+class ExpenseRevision:
+    expense_id: str
+    version_after: int
+    action: str                   # CREATED | UPDATED | DELETED | RESTORED
+    actor_id: str
+    before: Optional[dict]
+    after: dict
+    changed_at: str
+
+
+@dataclass
+class Settlement:
+    id: str
+    group_id: Optional[str]
+    payer_id: str
+    payee_id: str
+    amount_minor: int
+    currency: str
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. Strategy Pattern for Split Calculation (Integer Minor Units Only)
+# ─────────────────────────────────────────────────────────────────────────────
+class SplitStrategy(ABC):
+    @abstractmethod
+    def calculate(self, total_minor: int, inputs: dict) -> Dict[str, int]:
+        pass
+
+
+class EqualSplitStrategy(SplitStrategy):
+    def calculate(self, total_minor: int, inputs: dict) -> Dict[str, int]:
+        participants = sorted(inputs["participants"])
+        if not participants:
+            raise ValidationError("Need at least one participant")
+        base, rem = divmod(total_minor, len(participants))
+        return {uid: base + (1 if i < rem else 0) for i, uid in enumerate(participants)}
+
+
+class ExactSplitStrategy(SplitStrategy):
+    def calculate(self, total_minor: int, inputs: dict) -> Dict[str, int]:
+        amounts: Dict[str, int] = inputs["amounts"]
+        if any(v < 0 for v in amounts.values()):
+            raise ValidationError("Negative split not allowed")
+        if sum(amounts.values()) != total_minor:
+            raise ValidationError(f"Exact splits {sum(amounts.values())} != total {total_minor}")
+        return dict(amounts)
+
+
+class PercentSplitStrategy(SplitStrategy):
+    def calculate(self, total_minor: int, inputs: dict) -> Dict[str, int]:
+        percents: Dict[str, Decimal] = {k: Decimal(str(v)) for k, v in inputs["percents"].items()}
+        if sum(percents.values()) != Decimal("100"):
+            raise ValidationError("Percentages must sum to 100")
+        # Largest Remainder Method (prevents rounding drift)
+        raw = [(uid, (Decimal(total_minor) * p) / Decimal("100")) for uid, p in percents.items()]
+        floored = {uid: int(val) for uid, val in raw}
+        rem = total_minor - sum(floored.values())
+        by_frac = sorted(raw, key=lambda x: (-(x[1] - int(x[1])), x[0]))
+        for i in range(rem):
+            floored[by_frac[i][0]] += 1
+        return floored
+
+
+class SharesSplitStrategy(SplitStrategy):
+    def calculate(self, total_minor: int, inputs: dict) -> Dict[str, int]:
+        shares: Dict[str, int] = inputs["shares"]
+        total_shares = sum(shares.values())
+        if total_shares <= 0:
+            raise ValidationError("Total shares must be > 0")
+        raw = [(uid, (Decimal(total_minor) * Decimal(s)) / Decimal(total_shares)) for uid, s in shares.items()]
+        floored = {uid: int(val) for uid, val in raw}
+        rem = total_minor - sum(floored.values())
+        by_frac = sorted(raw, key=lambda x: (-(x[1] - int(x[1])), x[0]))
+        for i in range(rem):
+            floored[by_frac[i][0]] += 1
+        return floored
+
+
+SPLIT_STRATEGIES: Dict[SplitType, SplitStrategy] = {
+    SplitType.EQUAL: EqualSplitStrategy(),
+    SplitType.EXACT: ExactSplitStrategy(),
+    SplitType.PERCENT: PercentSplitStrategy(),
+    SplitType.SHARES: SharesSplitStrategy(),
+}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. Pure Delta Math + Debt Simplification Engine
+# ─────────────────────────────────────────────────────────────────────────────
+def compute_deltas(payers: Dict[str, int], splits: Dict[str, int]):
+    """Returns (user_net_deltas, pairwise_deltas) with canonical pair ordering."""
+    users = sorted(set(payers) | set(splits))
+    user_net = {u: payers.get(u, 0) - splits.get(u, 0) for u in users}
+    if sum(user_net.values()) != 0:
+        raise InvariantViolationError(f"Zero-sum broken! sum={sum(user_net.values())}")
+
+    creditors = [[u, amt] for u, amt in user_net.items() if amt > 0]
+    debtors = [[u, -amt] for u, amt in user_net.items() if amt < 0]
+
+    pairwise: Dict[Tuple[str, str], int] = {}
+    ci = di = 0
+    while ci < len(creditors) and di < len(debtors):
+        c_user, c_amt = creditors[ci]
+        d_user, d_amt = debtors[di]
+        tx = min(c_amt, d_amt)
+        a, b = canonical_pair(c_user, d_user)
+        # Convention: + means user_b owes user_a; - means user_a owes user_b
+        signed = tx if c_user == a else -tx
+        pairwise[(a, b)] = pairwise.get((a, b), 0) + signed
+        creditors[ci][1] -= tx
+        debtors[di][1] -= tx
+        if creditors[ci][1] == 0:
+            ci += 1
+        if debtors[di][1] == 0:
+            di += 1
+
+    return user_net, pairwise
+
+
+def simplify_debts(net_map: Dict[str, int]) -> List[Tuple[str, str, int]]:
+    """Greedy Max-Heap Min-Cash-Flow: O(N log N), emits <= N-1 transfers."""
+    creditors = [(-amt, uid) for uid, amt in net_map.items() if amt > 0]
+    debtors = [(amt, uid) for uid, amt in net_map.items() if amt < 0]
+    heapq.heapify(creditors)
+    heapq.heapify(debtors)
+
+    transfers = []
+    while creditors and debtors:
+        neg_c, c_id = heapq.heappop(creditors)
+        neg_d, d_id = heapq.heappop(debtors)
+        c_amt, d_amt = -neg_c, -neg_d
+        pay = min(c_amt, d_amt)
+        transfers.append((d_id, c_id, pay))  # d_id pays c_id
+        if c_amt > pay:
+            heapq.heappush(creditors, (-(c_amt - pay), c_id))
+        if d_amt > pay:
+            heapq.heappush(debtors, (-(d_amt - pay), d_id))
+    return transfers
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. In-Memory Transactional Splitwise DB & Service
+# ─────────────────────────────────────────────────────────────────────────────
+class SplitwiseEngine:
+    def __init__(self, users: Dict[str, str]):
+        # Tables
+        self.users: Dict[str, str] = users
+        self.expenses: Dict[str, Expense] = {}
+        self.settlements: Dict[str, Settlement] = {}
+        # balances[(group_id, currency, user_a, user_b)] = net_minor (+ => b owes a)
+        self.balances: Dict[Tuple[Optional[str], str, str, str], int] = {}
+        # net_balances[(group_id, currency, user_id)] = net_minor (+ => owed money)
+        self.net_balances: Dict[Tuple[Optional[str], str, str], int] = {}
+        self.revisions: List[ExpenseRevision] = []
+        self.outbox: List[str] = []
+        self.idempotency_keys: Dict[str, Expense] = {}
+
+    # ── Atomic TX Snapshot / Rollback Simulation ─────────────────────────────
+    def _tx_run(self, fn):
+        snap = copy.deepcopy((
+            self.expenses, self.settlements, self.balances,
+            self.net_balances, self.revisions, self.outbox, self.idempotency_keys
+        ))
+        try:
+            result = fn()
+            self.verify_invariants()
+            return result
+        except Exception:
+            (
+                self.expenses, self.settlements, self.balances,
+                self.net_balances, self.revisions, self.outbox, self.idempotency_keys
+            ) = snap
+            raise
+
+    def _apply_deltas(self, group_id: Optional[str], currency: str,
+                      payers: Dict[str, int], splits: Dict[str, int], sign: int = 1):
+        user_net, pairwise = compute_deltas(payers, splits)
+
+        # Lock/update in deterministic sorted order (prevents deadlocks in SQL)
+        for (a, b) in sorted(pairwise.keys()):
+            key = (group_id, currency, a, b)
+            new_val = self.balances.get(key, 0) + sign * pairwise[(a, b)]
+            if new_val == 0:
+                self.balances.pop(key, None)
+            else:
+                self.balances[key] = new_val
+
+        for uid in sorted(user_net.keys()):
+            key = (group_id, currency, uid)
+            new_val = self.net_balances.get(key, 0) + sign * user_net[uid]
+            if new_val == 0:
+                self.net_balances.pop(key, None)
+            else:
+                self.net_balances[key] = new_val
+
+    def _now(self) -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    def _snap_expense(self, exp: Expense) -> dict:
+        return {
+            "description": exp.description,
+            "total": exp.total_amount_minor,
+            "currency": exp.currency,
+            "split_type": exp.split_type.value,
+            "payers": dict(exp.payers),
+            "splits": dict(exp.splits),
+            "status": exp.status.value,
+            "version": exp.version,
+        }
+
+    # ── Core Operations ──────────────────────────────────────────────────────
+    def add_expense(self, group_id: Optional[str], description: str, total_minor: int,
+                    currency: str, split_type: SplitType, payers: Dict[str, int],
+                    split_inputs: dict, actor_id: str, idempotency_key: str,
+                    expense_id: Optional[str] = None) -> Expense:
+        if idempotency_key in self.idempotency_keys:
+            print(f"  [IDEMPOTENT REPLAY] key='{idempotency_key}' -> returning cached {self.idempotency_keys[idempotency_key].id}")
+            return self.idempotency_keys[idempotency_key]
+
+        def tx():
+            if total_minor <= 0:
+                raise ValidationError("Expense total must be > 0")
+            if sum(payers.values()) != total_minor:
+                raise ValidationError("Payers sum must equal total")
+            splits = SPLIT_STRATEGIES[split_type].calculate(total_minor, split_inputs)
+            eid = expense_id or f"e_{uuid.uuid4().hex[:4]}"
+            exp = Expense(
+                id=eid, group_id=group_id, description=description,
+                total_amount_minor=total_minor, currency=currency,
+                split_type=split_type, payers=dict(payers), splits=splits,
+                created_by=actor_id, version=1, status=ExpenseStatus.ACTIVE,
+            )
+            self.expenses[eid] = exp
+            self._apply_deltas(group_id, currency, exp.payers, exp.splits, sign=+1)
+            self.revisions.append(ExpenseRevision(eid, 1, "CREATED", actor_id, None, self._snap_expense(exp), self._now()))
+            self.outbox.append(f"EXPENSE_CREATED:{eid}:v1")
+            self.idempotency_keys[idempotency_key] = exp
+            return exp
+
+        return self._tx_run(tx)
+
+    def update_expense(self, expense_id: str, expected_version: int, description: str,
+                       total_minor: int, currency: str, split_type: SplitType,
+                       payers: Dict[str, int], split_inputs: dict, actor_id: str) -> Expense:
+        def tx():
+            exp = self.expenses[expense_id]
+            if exp.version != expected_version:
+                raise OptimisticLockError(f"Version conflict on {expense_id}: expected v{expected_version}, actual v{exp.version}")
+            if exp.status != ExpenseStatus.ACTIVE:
+                raise ValidationError(f"Cannot edit {expense_id} while status is {exp.status.value}")
+            if sum(payers.values()) != total_minor:
+                raise ValidationError("New payers sum must equal new total")
+
+            before = self._snap_expense(exp)
+
+            # 1. FULL REVERSAL of old currency / payers / splits
+            self._apply_deltas(exp.group_id, exp.currency, exp.payers, exp.splits, sign=-1)
+
+            # 2. Compute & validate new splits
+            new_splits = SPLIT_STRATEGIES[split_type].calculate(total_minor, split_inputs)
+            exp.description = description
+            exp.total_amount_minor = total_minor
+            exp.currency = currency
+            exp.split_type = split_type
+            exp.payers = dict(payers)
+            exp.splits = new_splits
+            exp.version += 1
+
+            # 3. FULL RE-APPLY of new currency / payers / splits
+            self._apply_deltas(exp.group_id, exp.currency, exp.payers, exp.splits, sign=+1)
+
+            self.revisions.append(ExpenseRevision(expense_id, exp.version, "UPDATED", actor_id, before, self._snap_expense(exp), self._now()))
+            self.outbox.append(f"EXPENSE_UPDATED:{expense_id}:v{exp.version}")
+            return exp
+
+        return self._tx_run(tx)
+
+    def delete_expense(self, expense_id: str, expected_version: int, actor_id: str) -> Expense:
+        def tx():
+            exp = self.expenses[expense_id]
+            if exp.version != expected_version:
+                raise OptimisticLockError(f"Version conflict on {expense_id}: expected v{expected_version}, actual v{exp.version}")
+            if exp.status == ExpenseStatus.DELETED:
+                raise ValidationError(f"{expense_id} is already DELETED")
+
+            before = self._snap_expense(exp)
+            # Soft delete: keep payers/splits for audit & restore, reverse ledger effect!
+            self._apply_deltas(exp.group_id, exp.currency, exp.payers, exp.splits, sign=-1)
+            exp.status = ExpenseStatus.DELETED
+            exp.deleted_at = self._now()
+            exp.version += 1
+
+            self.revisions.append(ExpenseRevision(expense_id, exp.version, "DELETED", actor_id, before, self._snap_expense(exp), self._now()))
+            self.outbox.append(f"EXPENSE_DELETED:{expense_id}:v{exp.version}")
+            return exp
+
+        return self._tx_run(tx)
+
+    def restore_expense(self, expense_id: str, expected_version: int, actor_id: str) -> Expense:
+        def tx():
+            exp = self.expenses[expense_id]
+            if exp.version != expected_version:
+                raise OptimisticLockError(f"Version conflict on {expense_id}: expected v{expected_version}, actual v{exp.version}")
+            if exp.status == ExpenseStatus.ACTIVE:
+                raise ValidationError(f"{expense_id} is already ACTIVE")
+
+            before = self._snap_expense(exp)
+            # Re-apply exact preserved payers/splits
+            self._apply_deltas(exp.group_id, exp.currency, exp.payers, exp.splits, sign=+1)
+            exp.status = ExpenseStatus.ACTIVE
+            exp.deleted_at = None
+            exp.version += 1
+
+            self.revisions.append(ExpenseRevision(expense_id, exp.version, "RESTORED", actor_id, before, self._snap_expense(exp), self._now()))
+            self.outbox.append(f"EXPENSE_RESTORED:{expense_id}:v{exp.version}")
+            return exp
+
+        return self._tx_run(tx)
+
+    def settle_up(self, group_id: Optional[str], payer_id: str, payee_id: str,
+                  amount_minor: int, currency: str) -> Settlement:
+        def tx():
+            if amount_minor <= 0 or payer_id == payee_id:
+                raise ValidationError("Invalid settlement")
+            sid = f"s_{uuid.uuid4().hex[:4]}"
+            s = Settlement(sid, group_id, payer_id, payee_id, amount_minor, currency)
+            self.settlements[sid] = s
+            # payer gives money (+), payee receives money (-)
+            self._apply_deltas(group_id, currency, {payer_id: amount_minor}, {payee_id: amount_minor}, sign=+1)
+            self.outbox.append(f"SETTLEMENT_RECORDED:{sid}")
+            return s
+
+        return self._tx_run(tx)
+
+    # ── Invariant Check & Visualization ──────────────────────────────────────
+    def verify_invariants(self):
+        buckets: Dict[Tuple[Optional[str], str], int] = {}
+        for (g, c, _), amt in self.net_balances.items():
+            buckets[(g, c)] = buckets.get((g, c), 0) + amt
+        for gc, total in buckets.items():
+            if total != 0:
+                raise InvariantViolationError(f"Zero-sum failed for {gc}: {total}")
+
+        # Verify pairwise sum == net_balances
+        recomputed: Dict[Tuple[Optional[str], str, str], int] = {}
+        for (g, c, a, b), amt in self.balances.items():
+            recomputed[(g, c, a)] = recomputed.get((g, c, a), 0) + amt
+            recomputed[(g, c, b)] = recomputed.get((g, c, b), 0) - amt
+        if recomputed != self.net_balances:
+            raise InvariantViolationError("Pairwise ledger drifted from net_balances!")
+
+    def get_simplified(self, group_id: Optional[str], currency: str) -> List[Tuple[str, str, int]]:
+        net_map = {u: amt for (g, c, u), amt in self.net_balances.items() if g == group_id and c == currency}
+        return simplify_debts(net_map)
+
+    def render_state(self, title: str):
+        print(f"\n{'=' * 74}\n  {title}\n{'=' * 74}")
+        print("  [Table: expenses]")
+        for e in self.expenses.values():
+            print(f"    {e.id} | v{e.version} | {e.status.value:7s} | {e.description:16s} | "
+                  f"{fmt_money(e.total_amount_minor, e.currency):>9s} {e.currency} | "
+                  f"payers={e.payers} splits={e.splits}")
+
+        print("  [Table: balances] (canonical user_a < user_b)")
+        if not self.balances:
+            print("    (all settled to 0)")
+        for (g, c, a, b), amt in sorted(self.balances.items()):
+            debtor, creditor = (self.users[b], self.users[a]) if amt > 0 else (self.users[a], self.users[b])
+            print(f"    ({g}, {c}) {a}<{b} : {amt:+7d}  =>  {debtor} owes {creditor} {fmt_money(abs(amt), c)}")
+
+        print("  [Table: group_user_net_balances]")
+        for (g, c, u), amt in sorted(self.net_balances.items()):
+            print(f"    ({g}, {c}) {self.users[u]:7s} : {fmt_money(amt, c):>10s}")
+
+        print(f"  [Outbox Events] {self.outbox[-1] if self.outbox else 'none'} (total={len(self.outbox)})")
+
+    def export_dot(self, group_id: Optional[str], currency: str, simplified: bool = False) -> str:
+        """Exports current debt graph as Graphviz DOT (paste at dreampuf.github.io/GraphvizOnline)."""
+        lines = [f'digraph "{group_id}_{currency}" {{ rankdir=LR; node [shape=circle, style=filled, fillcolor="#dbeafe"];']
+        if simplified:
+            for d, c, amt in self.get_simplified(group_id, currency):
+                lines.append(f'  "{self.users[d]}" -> "{self.users[c]}" [label="{fmt_money(amt, currency)}", color="#059669"];')
+        else:
+            for (g, c, a, b), amt in sorted(self.balances.items()):
+                if g == group_id and c == currency:
+                    d, cr = (b, a) if amt > 0 else (a, b)
+                    lines.append(f'  "{self.users[d]}" -> "{self.users[cr]}" [label="{fmt_money(abs(amt), c)}"];')
+        lines.append("}")
+        return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. Interactive Walkthrough Demo
+# ─────────────────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    app = SplitwiseEngine({"u1": "Alice", "u2": "Bob", "u3": "Charlie", "u4": "Dave"})
+
+    # 1. Multi-payer EQUAL expense with odd-paise remainder (100000 / 3 = 33334, 33333, 33333)
+    app.add_expense(
+        "g_goa", "Dinner", 100000, "INR", SplitType.EQUAL,
+        payers={"u1": 70000, "u2": 30000},
+        split_inputs={"participants": ["u1", "u2", "u3"]},
+        actor_id="u1", idempotency_key="k1", expense_id="e1",
+    )
+    app.render_state("STEP 1: ADD e1 (Multi-payer Dinner ₹1,000, Equal 3-way)")
+
+    # 2. Duplicate network retry (same idempotency key)
+    app.add_expense(
+        "g_goa", "Dinner", 100000, "INR", SplitType.EQUAL,
+        payers={"u1": 70000, "u2": 30000},
+        split_inputs={"participants": ["u1", "u2", "u3"]},
+        actor_id="u1", idempotency_key="k1", expense_id="e1",
+    )
+
+    # 3. Stale optimistic lock edit attempt (MUST fail & leave DB untouched!)
+    try:
+        app.update_expense(
+            "e1", expected_version=99, description="Bad Edit", total_minor=50000,
+            currency="INR", split_type=SplitType.EXACT,
+            payers={"u1": 50000}, split_inputs={"amounts": {"u1": 50000}}, actor_id="u2",
+        )
+    except OptimisticLockError as err:
+        print(f"\n  [GUARD CAUGHT] {err}")
+
+    # 4. Valid UPDATE: Bob leaves bill, Dave joins, Alice pays all ₹1,200 (EXACT)
+    app.update_expense(
+        "e1", expected_version=1, description="Dinner + Drinks", total_minor=120000,
+        currency="INR", split_type=SplitType.EXACT,
+        payers={"u1": 120000},
+        split_inputs={"amounts": {"u1": 20000, "u3": 50000, "u4": 50000}},
+        actor_id="u1",
+    )
+    app.render_state("STEP 2: UPDATE e1 (v1 -> v2, reversed Bob, added Dave)")
+
+    # 5. Add e2 (payer NOT in split: Charlie pays ₹300 solely for Dave) + e3 (USD isolated)
+    app.add_expense(
+        "g_goa", "Taxi", 30000, "INR", SplitType.EXACT,
+        payers={"u3": 30000}, split_inputs={"amounts": {"u4": 30000}},
+        actor_id="u3", idempotency_key="k2", expense_id="e2",
+    )
+    app.add_expense(
+        "g_goa", "Airport Coffee", 2000, "USD", SplitType.EQUAL,
+        payers={"u2": 2000}, split_inputs={"participants": ["u1", "u2"]},
+        actor_id="u2", idempotency_key="k3", expense_id="e3",
+    )
+    app.render_state("STEP 3: ADD e2 (INR Taxi) & e3 (USD Coffee — isolated!)")
+
+    print("\n  [SIMPLIFIED INR DEBTS] (3 edges collapsed to 2):")
+    for d, c, amt in app.get_simplified("g_goa", "INR"):
+        print(f"    {app.users[d]} -> {app.users[c]}: {fmt_money(amt, 'INR')}")
+
+    # 6. Soft-DELETE e2
+    app.delete_expense("e2", expected_version=1, actor_id="u3")
+    app.render_state("STEP 4: SOFT-DELETE e2 (v1 -> v2, Taxi reversed, rows kept!)")
+
+    # 7. RESTORE e2
+    app.restore_expense("e2", expected_version=2, actor_id="u3")
+    app.render_state("STEP 5: RESTORE e2 (v2 -> v3, Taxi re-applied cleanly!)")
+
+    # 8. Partial Settlement: Dave pays Alice ₹500
+    app.settle_up("g_goa", payer_id="u4", payee_id="u1", amount_minor=50000, currency="INR")
+    app.render_state("STEP 6: SETTLE UP (Dave pays Alice ₹500.00 INR)")
+
+    # Print Revision Audit Trail for e2
+    print("\n  [AUDIT TRAIL: expense_revisions for e2]")
+    for r in [rev for rev in app.revisions if rev.expense_id == "e2"]:
+        print(f"    v{r.version_after} | {r.action:8s} | before={r.before['status'] if r.before else None} -> after={r.after['status']}")
+
+    print("\n  [GRAPHVIZ DOT (Simplified INR)]")
+    print(app.export_dot("g_goa", "INR", simplified=True))
