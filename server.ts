@@ -99,28 +99,7 @@ function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
   const tikzLibs = new Set<string>();
   const preambleLines: string[] = [];
 
-  // Separate optional preamble (before \begin{document}) from document body.
-  const docBeginMatch = source.match(/\\begin\s*\{document\}/i);
-  const docEndMatch = source.match(/\\end\s*\{document\}/i);
-
-  let rawPreamble = '';
-  let rawBody = source;
-
-  if (docBeginMatch && docBeginMatch.index !== undefined) {
-    rawPreamble = source.slice(0, docBeginMatch.index);
-    const bodyStart = docBeginMatch.index + docBeginMatch[0].length;
-    const bodyEnd =
-      docEndMatch && docEndMatch.index !== undefined && docEndMatch.index > bodyStart
-        ? docEndMatch.index
-        : source.length;
-    rawBody = source.slice(bodyStart, bodyEnd).trim();
-  }
-
-  // Strip \documentclass[...]{...} because node-tikzjax provides standalone documentclass.
-  rawPreamble = rawPreamble.replace(/\\documentclass\s*(?:\[[^\]]*\])?\s*\{[^}]*\}/gi, '');
-
-  // Extract \usepackage[opts]{pkg1,pkg2} from preamble.
-  rawPreamble = rawPreamble.replace(
+  source.replace(
     /\\usepackage\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/gi,
     (_full, opts: string | undefined, pkgList: string) => {
       const optionStr = (opts ?? '').trim();
@@ -128,11 +107,7 @@ function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
         const pkg = rawPkg.trim();
         if (!pkg || pkg === 'tikz' || pkg === 'pgf') continue;
         if (ALLOWED_PACKAGES.has(pkg)) {
-          // Only preserve options when explicitly declared and compatible.
-          if (pkg === 'xcolor' && !texPackages[pkg]) {
-            continue;
-          }
-          if (ALLOWED_PACKAGES.has(pkg) && !(pkg in texPackages)) {
+          if (!(pkg in texPackages)) {
             texPackages[pkg] = optionStr;
           }
         } else {
@@ -143,8 +118,7 @@ function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
     }
   );
 
-  // Extract \usetikzlibrary{...} from preamble.
-  rawPreamble = rawPreamble.replace(/\\usetikzlibrary\s*\{([^}]*)\}/gi, (_full, list: string) => {
+  source.replace(/\\usetikzlibrary\s*\{([^}]*)\}/gi, (_full, list: string) => {
     for (const lib of list.split(',')) {
       const cleaned = lib.trim();
       if (cleaned) tikzLibs.add(cleaned);
@@ -152,44 +126,20 @@ function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
     return '';
   });
 
-  // Also lift any \usepackage / \usetikzlibrary accidentally placed before \begin{circuitikz} without \begin{document}.
-  if (!docBeginMatch) {
-    rawBody = rawBody.replace(
-      /\\usepackage\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/gi,
-      (_full, opts: string | undefined, pkgList: string) => {
-        const optionStr = (opts ?? '').trim();
-        for (const rawPkg of pkgList.split(',')) {
-          const pkg = rawPkg.trim();
-          if (!pkg || pkg === 'tikz' || pkg === 'pgf' || pkg === 'xcolor') continue;
-          if (ALLOWED_PACKAGES.has(pkg) && !(pkg in texPackages)) {
-            texPackages[pkg] = optionStr;
-          }
-        }
-        return '';
-      }
-    );
-    rawBody = rawBody.replace(/\\usetikzlibrary\s*\{([^}]*)\}/gi, (_full, list: string) => {
-      for (const lib of list.split(',')) {
-        const cleaned = lib.trim();
-        if (cleaned) tikzLibs.add(cleaned);
-      }
-      return '';
-    });
-    rawBody = rawBody.replace(/\\documentclass\s*(?:\[[^\]]*\])?\s*\{[^}]*\}/gi, '');
-  }
+  const bodyLines = source.split(/\r?\n/).filter((line) => {
+    const trimmed = line.trim();
+    if (/^\\documentclass\b/i.test(trimmed)) return false;
+    if (/^\\begin\s*\{document\}/i.test(trimmed)) return false;
+    if (/^\\end\s*\{document\}/i.test(trimmed)) return false;
+    if (/^\\usepackage\b/i.test(trimmed)) return false;
+    if (/^\\usetikzlibrary\b/i.test(trimmed)) return false;
+    return true;
+  });
 
-  // Retain safe custom preamble definitions (\tikzset, \ctikzset, \pgfplotsset, \definecolor, \newcommand, etc.)
-  const cleanedPreamble = rawPreamble
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('%'))
-    .join('\n');
-  if (cleanedPreamble) {
-    preambleLines.push(cleanedPreamble);
-  }
+  let rawBody = bodyLines.join('\n').trim();
 
   // Auto-detect required packages from body environments so bare snippets compile immediately.
-  if (/\\begin\s*\{circuitikz\}/i.test(rawBody) || /\\ctikzset\b/i.test(rawBody + cleanedPreamble)) {
+  if (/\\begin\s*\{circuitikz\}/i.test(rawBody) || /\\ctikzset\b/i.test(rawBody)) {
     if (!('circuitikz' in texPackages)) {
       texPackages.circuitikz = '';
     }

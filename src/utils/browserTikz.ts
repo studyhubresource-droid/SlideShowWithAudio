@@ -182,31 +182,13 @@ function unwrapCodeFence(raw: string): string {
 }
 
 function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
-  const source = unwrapCodeFence(rawSource).replace(/^\uFEFF/, '').trim();
+  let source = unwrapCodeFence(rawSource).replace(/^\uFEFF/, '').trim();
   const warnings: string[] = [];
   const texPackages: Record<string, string> = {};
   const tikzLibs = new Set<string>();
   const preambleLines: string[] = [];
 
-  const docBeginMatch = source.match(/\\begin\s*\{document\}/i);
-  const docEndMatch = source.match(/\\end\s*\{document\}/i);
-
-  let rawPreamble = '';
-  let rawBody = source;
-
-  if (docBeginMatch && docBeginMatch.index !== undefined) {
-    rawPreamble = source.slice(0, docBeginMatch.index);
-    const bodyStart = docBeginMatch.index + docBeginMatch[0].length;
-    const bodyEnd =
-      docEndMatch && docEndMatch.index !== undefined && docEndMatch.index > bodyStart
-        ? docEndMatch.index
-        : source.length;
-    rawBody = source.slice(bodyStart, bodyEnd).trim();
-  }
-
-  rawPreamble = rawPreamble.replace(/\\documentclass\s*(?:\[[^\]]*\])?\s*\{[^}]*\}/gi, '');
-
-  rawPreamble = rawPreamble.replace(
+  source.replace(
     /\\usepackage\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/gi,
     (_full, opts: string | undefined, pkgList: string) => {
       const optionStr = (opts ?? '').trim();
@@ -214,9 +196,6 @@ function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
         const pkg = rawPkg.trim();
         if (!pkg || pkg === 'tikz' || pkg === 'pgf') continue;
         if (ALLOWED_PACKAGES.has(pkg)) {
-          if (pkg === 'xcolor' && !texPackages[pkg]) {
-            continue;
-          }
           if (!(pkg in texPackages)) {
             texPackages[pkg] = optionStr;
           }
@@ -228,7 +207,7 @@ function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
     }
   );
 
-  rawPreamble = rawPreamble.replace(/\\usetikzlibrary\s*\{([^}]*)\}/gi, (_full, list: string) => {
+  source.replace(/\\usetikzlibrary\s*\{([^}]*)\}/gi, (_full, list: string) => {
     for (const lib of list.split(',')) {
       const cleaned = lib.trim();
       if (cleaned) tikzLibs.add(cleaned);
@@ -236,41 +215,19 @@ function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
     return '';
   });
 
-  if (!docBeginMatch) {
-    rawBody = rawBody.replace(
-      /\\usepackage\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/gi,
-      (_full, opts: string | undefined, pkgList: string) => {
-        const optionStr = (opts ?? '').trim();
-        for (const rawPkg of pkgList.split(',')) {
-          const pkg = rawPkg.trim();
-          if (!pkg || pkg === 'tikz' || pkg === 'pgf' || pkg === 'xcolor') continue;
-          if (ALLOWED_PACKAGES.has(pkg) && !(pkg in texPackages)) {
-            texPackages[pkg] = optionStr;
-          }
-        }
-        return '';
-      }
-    );
-    rawBody = rawBody.replace(/\\usetikzlibrary\s*\{([^}]*)\}/gi, (_full, list: string) => {
-      for (const lib of list.split(',')) {
-        const cleaned = lib.trim();
-        if (cleaned) tikzLibs.add(cleaned);
-      }
-      return '';
-    });
-    rawBody = rawBody.replace(/\\documentclass\s*(?:\[[^\]]*\])?\s*\{[^}]*\}/gi, '');
-  }
+  const bodyLines = source.split(/\r?\n/).filter((line) => {
+    const trimmed = line.trim();
+    if (/^\\documentclass\b/i.test(trimmed)) return false;
+    if (/^\\begin\s*\{document\}/i.test(trimmed)) return false;
+    if (/^\\end\s*\{document\}/i.test(trimmed)) return false;
+    if (/^\\usepackage\b/i.test(trimmed)) return false;
+    if (/^\\usetikzlibrary\b/i.test(trimmed)) return false;
+    return true;
+  });
 
-  const cleanedPreamble = rawPreamble
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('%'))
-    .join('\n');
-  if (cleanedPreamble) {
-    preambleLines.push(cleanedPreamble);
-  }
+  let rawBody = bodyLines.join('\n').trim();
 
-  if (/\\begin\s*\{circuitikz\}/i.test(rawBody) || /\\ctikzset\b/i.test(rawBody + cleanedPreamble)) {
+  if (/\\begin\s*\{circuitikz\}/i.test(rawBody) || /\\ctikzset\b/i.test(rawBody)) {
     if (!('circuitikz' in texPackages)) {
       texPackages.circuitikz = '';
     }
@@ -304,7 +261,7 @@ function normalizeTikzSource(rawSource: string): NormalizedTikzInput {
     rawBody = `\\begin{tikzpicture}\n${rawBody}\n\\end{tikzpicture}`;
   }
 
-  const body = `\\begin{document}\n${rawBody.trim()}\n\\end{document}`;
+  const body = `\\begin{document}\n${rawBody}\n\\end{document}`;
 
   return {
     body,

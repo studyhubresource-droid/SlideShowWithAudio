@@ -58,6 +58,11 @@ export function TikzFrame({
     let cancelled = false;
     const controller = new AbortController();
 
+    setSvg(null);
+    setWarnings([]);
+    setError(null);
+    setLoading(true);
+
     if (!cleanedSource) {
       setSvg(null);
       setWarnings([]);
