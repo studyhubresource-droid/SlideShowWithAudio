@@ -164,7 +164,7 @@ function compileInWorker(
     const timeoutId = window.setTimeout(() => {
       if (!pendingJobs.has(id)) return;
       resetWorker(
-        'TikZ compilation timed out after 25 seconds. Check for syntax errors or infinite LaTeX loops.'
+        'TikZ compilation timed out after 60 seconds. Check for syntax errors or infinite LaTeX loops.'
       );
     }, COMPILE_TIMEOUT_MS);
 

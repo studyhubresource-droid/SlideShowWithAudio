@@ -414,7 +414,8 @@ async function startServer(): Promise<void> {
     express.static(fs.existsSync(builtTikzTexDir) ? builtTikzTexDir : tikzTexDir, {
       setHeaders(res, filePath) {
         if (filePath.endsWith('.gz')) {
-          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Type', 'application/gzip');
+          res.setHeader('Access-Control-Allow-Origin', '*');
         }
       },
     })

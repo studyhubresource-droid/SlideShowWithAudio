@@ -4,6 +4,15 @@ This document explains how lesson backups, folder slide organization, voiceover 
 
 ---
 
+## 🚀 Quick-Start: Testing with the Included Backup JSON
+If you want to verify all app features immediately without authoring content from scratch:
+1. Open the live app at your deployed URL (e.g., GitHub Pages).
+2. Click **Open** (or press `Ctrl+Shift+O`) to open the **Groups & Pages Library**.
+3. Click **Import JSON Backup** and select your exported library JSON file (e.g. `html-canvas-library-2026-12-26...json`).
+4. Instantly explore folders like `DBMS` (containing fully synchronized voiceovers, Mermaid E-R diagrams, sequence diagrams, and CircuiTikZ analog circuits).
+
+---
+
 ## 1. How Backup JSON Files Work
 When you export a backup from the app, it saves a `.json` file containing your folder hierarchy and page items. When you upload or import this JSON file into a deployed instance (such as GitHub Pages), the app reconstructs your exact library structure in the browser's offline storage (IndexedDB). 
 - **Page ID Remapping**: The app automatically remaps internal IDs (`pg_...`) during import so references between lesson slides and folder diagrams never break.
