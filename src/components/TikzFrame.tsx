@@ -1,5 +1,6 @@
 import {useEffect, useMemo, useState} from 'react';
 import {AlertCircle, Loader2} from 'lucide-react';
+import {compileTikzInBrowser} from '../utils/browserTikz';
 import {
   looksLikeMermaid,
   looksLikePlantUml,
@@ -13,8 +14,6 @@ import {PythonDiagramsFrame} from './PythonDiagramsFrame';
 import {SvgPanZoomCanvas} from './SvgPanZoomCanvas';
 
 const tikzClientCache = new Map<string, {svg: string; warnings: string[]}>();
-const STATIC_TIKZ_ERROR =
-  'TikZ / CircuiTikZ compilation requires a Node.js backend server (/api/render/tikz), which is not available on static hosts like GitHub Pages. HTML, Mermaid, PlantUML, Python Diagrams, Asymptote, and Audio Lessons all run directly in the browser.';
 let apiTikzUnavailable =
   typeof window !== 'undefined' && /\.github\.io$/i.test(window.location.hostname);
 
@@ -39,6 +38,7 @@ export function TikzFrame({
   const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [statusMessage, setStatusMessage] = useState('Compiling LaTeX / TikZ…');
 
   const cleanedSource = useMemo(() => unwrapMarkdownFence(source).trim(), [source]);
   const misTaggedKind = useMemo<'diagrams' | 'mermaid' | 'plantuml' | null>(() => {
@@ -77,18 +77,45 @@ export function TikzFrame({
       return;
     }
 
-    if (apiTikzUnavailable) {
-      setSvg(null);
-      setWarnings([]);
-      setError(STATIC_TIKZ_ERROR);
-      setLoading(false);
-      onSvgReady?.(null);
-      return;
-    }
+    const runInBrowser = async () => {
+      try {
+        const result = await compileTikzInBrowser(cleanedSource, {
+          onProgress: (msg) => {
+            if (!cancelled) setStatusMessage(msg);
+          },
+        });
+        if (cancelled) return;
+        tikzClientCache.set(cleanedSource, result);
+        setSvg(result.svg);
+        setWarnings(result.warnings);
+        setError(null);
+        setLoading(false);
+        onSvgReady?.(result.svg);
+      } catch (err: unknown) {
+        if (cancelled) return;
+        setSvg(null);
+        setWarnings([]);
+        setError(
+          err instanceof Error ? err.message : 'Could not compile LaTeX/TikZ diagram in browser.'
+        );
+        setLoading(false);
+        onSvgReady?.(null);
+      }
+    };
 
     setLoading(true);
     setError(null);
 
+    if (apiTikzUnavailable) {
+      setStatusMessage('Preparing browser TeX engine…');
+      void runInBrowser();
+      return () => {
+        cancelled = true;
+        controller.abort();
+      };
+    }
+
+    setStatusMessage('Compiling LaTeX / TikZ…');
     fetch('/api/render/tikz', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -99,11 +126,7 @@ export function TikzFrame({
         if (res.status === 405 || res.status === 404) {
           apiTikzUnavailable = true;
           if (cancelled) return;
-          setSvg(null);
-          setWarnings([]);
-          setError(STATIC_TIKZ_ERROR);
-          setLoading(false);
-          onSvgReady?.(null);
+          void runInBrowser();
           return;
         }
         const data = (await res.json().catch(() => ({}))) as {
@@ -132,11 +155,7 @@ export function TikzFrame({
         if (cancelled) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
         apiTikzUnavailable = true;
-        setSvg(null);
-        setWarnings([]);
-        setError(STATIC_TIKZ_ERROR);
-        setLoading(false);
-        onSvgReady?.(null);
+        void runInBrowser();
       });
 
     return () => {
@@ -207,9 +226,9 @@ export function TikzFrame({
     return (
       <div className="flex flex-col items-center justify-center gap-2.5 w-full h-full bg-white text-slate-500 p-6 text-center">
         <Loader2 className="w-5 h-5 animate-spin text-slate-700" aria-hidden="true" />
-        <p className="text-xs font-medium text-slate-700">Compiling LaTeX / TikZ…</p>
+        <p className="text-xs font-medium text-slate-700">{statusMessage}</p>
         <p className="text-[11px] text-slate-400">
-          First compile takes a few seconds while TeX loads locally.
+          Runs locally via WebAssembly — first load caches the TeX engine in your browser.
         </p>
       </div>
     );

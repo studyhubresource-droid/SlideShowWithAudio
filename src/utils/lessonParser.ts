@@ -530,6 +530,12 @@ export function parseLesson(
             chosen.push(match);
           }
         }
+        // Stale IDs from an earlier backup import: fall back to the folder's slides
+        // instead of rendering the raw "@slides: pg_..." text on screen.
+        if (chosen.length === 0 && pool.length > 0) {
+          chosen = pool;
+          warnings.push('Saved slide IDs did not match this folder after import; showing all folder slides.');
+        }
       } else {
         // Explicitly none selected
         chosen = [];
@@ -688,14 +694,14 @@ export function parseLesson(
     }
   }
 
-  if (!visuals.trim()) {
+  if (!visuals.trim() || folderSelection.mode !== 'custom') {
     return {
       title: null,
       slides: [],
       isProgressiveDiagrams: false,
       voiceoverCount: voiceSegments.length,
       warnings: hasFolderSlides
-        ? ['No slides selected from folder. Check slides in the Slides tab.']
+        ? ['No slides selected from folder. Check slides in the Folder Slides tab.']
         : ['Paste your diagram/slides in the Slides tab and narration in the Voiceover tab, or add files to this folder.'],
     };
   }

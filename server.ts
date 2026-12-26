@@ -406,6 +406,20 @@ async function startServer(): Promise<void> {
     express.static(fs.existsSync(builtPumlDir) ? builtPumlDir : pumlDistDir)
   );
 
+  // Local static serving for browser-side WebAssembly TeX/TikZ/CircuiTikZ assets (~4.8 MB gzipped).
+  const tikzTexDir = path.resolve(__dirname, 'node_modules/node-tikzjax/tex');
+  const builtTikzTexDir = path.resolve(__dirname, 'dist/vendor/tikz-tex');
+  app.use(
+    '/vendor/tikz-tex',
+    express.static(fs.existsSync(builtTikzTexDir) ? builtTikzTexDir : tikzTexDir, {
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('.gz')) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+        }
+      },
+    })
+  );
+
   // Local LaTeX (TikZ + CircuiTikZ) -> SVG compilation route using bundled node-tikzjax WASM.
   app.post('/api/render/tikz', async (req: Request, res: Response) => {
     const rawSource = req.body?.source;

@@ -36,6 +36,11 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(tikzFonts)) {
             fs.cpSync(tikzFonts, distTikzFonts, {recursive: true, force: true});
           }
+          const tikzTex = path.resolve(__dirname, 'node_modules/node-tikzjax/tex');
+          const distTikzTex = path.resolve(distDir, 'vendor/tikz-tex');
+          if (fs.existsSync(distDir) && fs.existsSync(tikzTex)) {
+            fs.cpSync(tikzTex, distTikzTex, {recursive: true, force: true});
+          }
           const pumlSrc = path.resolve(__dirname, 'node_modules/@plantuml/core');
           const distPuml = path.resolve(distDir, 'vendor/plantuml');
           if (fs.existsSync(distDir) && fs.existsSync(pumlSrc)) {
@@ -53,7 +58,16 @@ export default defineConfig(() => {
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
-      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react', 'mermaid', '@viz-js/viz'],
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'lucide-react',
+        'mermaid',
+        '@viz-js/viz',
+        'buffer',
+        '@prinsss/dvi2html',
+      ],
       exclude: ['asymptote-web', '@plantuml/core'],
     },
     resolve: {

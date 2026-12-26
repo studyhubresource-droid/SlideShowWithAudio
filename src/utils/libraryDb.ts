@@ -416,10 +416,35 @@ export function mergeImportedLibrary(
     parentId: folder.parentId ? folderIdMap.get(folder.parentId) ?? null : null,
   }));
 
+  const pageIdMap = new Map<string, string>();
+  for (const page of imported.pages) {
+    pageIdMap.set(page.id, createId('pg'));
+  }
+
+  const rewriteSlideIds = (content: string): string =>
+    content.replace(
+      /^(@(?:folder-slides|slides|use|include)\s*[:=]\s*)([^\n]+)$/gim,
+      (_, prefix: string, list: string) => {
+        const remapped = list
+          .split(/([,;]+)/)
+          .map((part) => {
+            const trimmed = part.trim();
+            const mapped = pageIdMap.get(trimmed);
+            return mapped ? part.replace(trimmed, mapped) : part;
+          })
+          .join('');
+        return `${prefix}${remapped}`;
+      }
+    );
+
   const newPages: PageNode[] = imported.pages.map((page) => ({
     ...page,
-    id: createId('pg'),
+    id: pageIdMap.get(page.id)!,
     folderId: page.folderId ? folderIdMap.get(page.folderId) ?? null : null,
+    html:
+      page.kind === 'lesson' || /<<<VOICEOVER>>>/i.test(page.html)
+        ? rewriteSlideIds(page.html)
+        : page.html,
   }));
 
   return {

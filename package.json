@@ -14,10 +14,12 @@
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@plantuml/core": "^1.2026.10",
+    "@prinsss/dvi2html": "^0.0.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "@viz-js/viz": "^3.32.0",
     "asymptote-web": "^0.3.3",
+    "buffer": "^6.0.3",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",

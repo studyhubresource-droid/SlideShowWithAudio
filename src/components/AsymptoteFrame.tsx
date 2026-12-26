@@ -668,7 +668,7 @@ function composeAsyWithBrowserLabels(baseSvg: string, labels: CapturedAsyLabel[]
     const weightAttr = bold ? ' font-weight="700"' : ' font-weight="500"';
     const styleAttr = italic && !bold ? ' font-style="italic"' : '';
 
-    return `<text x="${(lbl.x + dx).toFixed(2)}" y="${(lbl.y + dy).toFixed(2)}" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="${fontSize.toFixed(2)}" fill="${fill}" text-anchor="${textAnchor}" dominant-baseline="${dominantBaseline}" stroke="white" stroke-width="2.4" stroke-linejoin="round" paint-order="stroke"${weightAttr}${styleAttr}${opacityAttr}>${svgContent}</text>`;
+    return `<text x="${(lbl.x + dx).toFixed(2)}" y="${(lbl.y + dy).toFixed(2)}" font-family="'Cambria Math', 'STIX Two Math', 'Segoe UI Symbol', 'DejaVu Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="${fontSize.toFixed(2)}" fill="${fill}" text-anchor="${textAnchor}" dominant-baseline="${dominantBaseline}" stroke="white" stroke-width="2.4" stroke-linejoin="round" paint-order="stroke"${weightAttr}${styleAttr}${opacityAttr}>${svgContent}</text>`;
   });
 
   return [
