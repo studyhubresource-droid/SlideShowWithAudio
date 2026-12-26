@@ -1,0 +1,26 @@
+Slide 1: Clients & API Gateway
+Every Splitwise request begins at the mobile or web client and enters through the API Gateway, which handles JWT authentication and rate limiting. Before any expense write happens, the gateway checks an Idempotency-Key sent by the client. If a user double-taps Save on a flaky network, this guard returns the cached response instead of charging the group twice.
+
+Slide 2: Core Domain Services
+Inside the application core, five focused services collaborate. The Group and User Service manages memberships and friendships. The Expense Service orchestrates creating, editing, and deleting bills. The Settlement Service records repayments. All financial mutations funnel into the Balance Ledger Service, while the Debt Simplifier runs purely as a read-time optimizer that never alters historical expense records.
+
+Slide 3: Add Expense & Split Engine
+Splitwise separates who paid from who owes. Multiple payers go into expense_payers, while the SplitStrategy Factory picks Equal, Exact, Percent, Shares, or Adjustment math to produce expense_splits. Money is stored strictly as integer minor units like paise or cents—never floating point—and the validator enforces the golden invariant that total paid equals total owed before writing to the database.
+
+Slide 4: PostgreSQL ACID Schema
+Everything commits atomically in PostgreSQL. Expenses, revisions, payers, and splits are the immutable source of truth. Pairwise debts live in the balances table using canonical ordering where user A's ID is always less than user B's ID: a positive amount means B owes A, and negative means A owes B. A parallel group_user_net_balances table stores each user's net position for instant reads, while Redis caches hot balance views and exchange rates.
+
+Slide 5: Update & Soft-Delete Flow
+When someone edits or deletes an expense, Splitwise locks the row using SELECT FOR UPDATE and checks optimistic versioning. A stale version immediately rolls back with a 409 Conflict to stop lost updates. Otherwise, the service fully reverses the old currency, payers, and splits first, then either applies the new deltas for an update or flips status to DELETED while keeping the line items intact for one-click restore and full audit history.
+
+Slide 6: Debt Simplification & Settle Up
+When Simplify Debts is turned on, raw cyclic debts are ignored in favor of each member's net balance. Two greedy max-heaps pair the largest creditor with the largest debtor, collapsing messy loops into at most N minus 1 transfers. The same net-balance table enforces the leave-group guard so nobody can leave with non-zero debt, and cross-group settle-all breaks one payment across every group inside a single batch transaction.
+
+Slide 7: Async Outbox & Background Jobs
+To prevent dual-write failures where a database commit succeeds but a notification fails, events are written to an outbox_events table in the same SQL transaction. A background relay publishes them to Kafka or SQS for push alerts and reminders. Recurring bills use cron workers with SKIP LOCKED to avoid duplicates, OCR workers pre-fill receipts stored in S3, and a nightly reconciliation job verifies the zero-sum invariant across every ledger.
+
+Slide 8: Edge Cases & Reliability Guards
+Four guards keep production math spotless. Odd divisions like splitting 100 rupees three ways distribute the leftover minor unit deterministically so no cent ever disappears. Locking balance rows in sorted user-ID order mathematically prevents A-versus-B deadlocks. Balances are isolated per currency so dollars and rupees never mix. And when a user deletes their account, Splitwise anonymizes their identity as a tombstone so friends' historical ledgers remain accurate.
+
+Full Overview:
+Putting it all together, Splitwise is an ACID-backed double-entry ledger disguised as a simple group app. Requests pass through idempotency and JWT guards into modular services that validate integer-only multi-payer splits, then atomically update immutable expense tables, canonical pairwise balances, net-balance projections, and outbox events inside one PostgreSQL transaction. Optimistic locking with full delta reversal makes edits, soft-deletes, and restores completely safe, while greedy max-heap simplification, multi-currency isolation, deterministic rounding, and nightly reconciliation keep every balance exact at scale.

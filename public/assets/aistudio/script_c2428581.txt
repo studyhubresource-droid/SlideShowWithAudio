@@ -1,0 +1,164 @@
+digraph Slide1 {
+  rankdir=LR;
+  label="Slide 1: Clients & API Gateway"; labelloc=t; fontsize=16;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fillcolor="#dbeafe", color="#1d4ed8"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  users [label="Mobile & Web\nClients", fillcolor="#e0f2fe"];
+  gw [label="API Gateway\nJWT & Rate Limit"];
+  idem [label="Idempotency-Key\nDuplicate Guard", shape=diamond, fillcolor="#fef3c7", color="#b45309"];
+  cache [label="Cached Response\n(Return 201)", fillcolor="#dcfce7", color="#15803d"];
+  core [label="Forward to\nExpense Service", fillcolor="#ede9fe", color="#6d28d9"];
+
+  users -> gw [label="HTTPS + Key"];
+  gw -> idem [label="Check Key"];
+  idem -> cache [label="Already Seen", color="#15803d"];
+  idem -> core [label="New Request", color="#6d28d9"];
+}
+---
+digraph Slide2 {
+  rankdir=LR;
+  label="Slide 2: Core Domain Services"; labelloc=t; fontsize=16;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fillcolor="#dbeafe", color="#1d4ed8"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  gw [label="API Gateway", fillcolor="#e0f2fe"];
+  group_svc [label="Group & User\nService"];
+  exp_svc [label="Expense\nService"];
+  settle_svc [label="Settlement\nService"];
+  bal_svc [label="Balance Ledger\nService", fillcolor="#ede9fe", color="#6d28d9"];
+  simp_svc [label="Debt Simplifier\n(Read-Only Heap)", fillcolor="#ccfbf1", color="#0f766e"];
+
+  gw -> group_svc [label="Groups / Members"];
+  gw -> exp_svc [label="Add / Edit / Delete"];
+  gw -> settle_svc [label="Pay Back"];
+  exp_svc -> bal_svc [label="Apply Deltas"];
+  settle_svc -> bal_svc [label="Offset Debt"];
+  bal_svc -> simp_svc [label="Read Net Balances"];
+}
+---
+digraph Slide3 {
+  rankdir=LR;
+  label="Slide 3: Add Expense & Split Engine"; labelloc=t; fontsize=16;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fillcolor="#ede9fe", color="#6d28d9"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  exp_svc [label="Expense Service", fillcolor="#dbeafe", color="#1d4ed8"];
+  payers [label="Multi-Payer\nexpense_payers", fillcolor="#e0f2fe", color="#0369a1"];
+  factory [label="SplitStrategy\nFactory"];
+  strat [label="Equal | Exact\nPercent | Shares | Adj"];
+  validator [label="Minor-Unit Check\nsum(paid) == sum(owed)", shape=diamond, fillcolor="#fef3c7", color="#b45309"];
+  db [label="Write to\nPostgreSQL TX", fillcolor="#dcfce7", color="#15803d"];
+
+  exp_svc -> payers [label="Paid Amounts"];
+  exp_svc -> factory [label="Split Type"];
+  factory -> strat [label="Selects"];
+  payers -> validator [label="Total Paid (Int)"];
+  strat -> validator [label="Total Owed (Int)"];
+  validator -> db [label="Valid (Zero-Sum)"];
+}
+---
+digraph Slide4 {
+  rankdir=LR;
+  label="Slide 4: PostgreSQL ACID Schema"; labelloc=t; fontsize=16;
+  node [shape=cylinder, style="filled", fontname="Helvetica", fillcolor="#dbeafe", color="#1d4ed8"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  pg_exp [label="expenses & revisions\n(version, status)"];
+  pg_lines [label="expense_payers &\nexpense_splits"];
+  pg_bal [label="balances\n(user_a < user_b)"];
+  pg_net [label="group_user_net\n_balances"];
+  pg_idem [label="idempotency_keys\n& settlements"];
+  cache [label="Redis Cache\nBalances & FX Rates", shape=box, style="rounded,filled", fillcolor="#ffedd5", color="#c2410c"];
+
+  pg_exp -> pg_lines [label="1 : N lines"];
+  pg_lines -> pg_bal [label="Derived Pairwise"];
+  pg_lines -> pg_net [label="Derived Net"];
+  pg_idem -> pg_bal [label="Settlement Offset"];
+  pg_bal -> cache [label="Hot Reads", style=dotted, color="#c2410c"];
+}
+---
+digraph Slide5 {
+  rankdir=LR;
+  label="Slide 5: Update & Soft-Delete Flow"; labelloc=t; fontsize=16;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fillcolor="#dbeafe", color="#1d4ed8"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  req [label="Edit / Delete\nRequest", fillcolor="#e0f2fe"];
+  lock [label="SELECT FOR UPDATE\nRow Lock", fillcolor="#fef3c7", color="#b45309"];
+  ver [label="version ==\nexpectedVersion?", shape=diamond, fillcolor="#fde68a", color="#b45309"];
+  conflict [label="ROLLBACK\n409 Conflict", fillcolor="#fee2e2", color="#b91c1c"];
+  rev [label="Reverse OLD Deltas\n(old group & currency)", fillcolor="#ffedd5", color="#c2410c"];
+  apply [label="Apply NEW Deltas OR\nstatus = 'DELETED'", fillcolor="#ede9fe", color="#6d28d9"];
+  bump [label="Bump Version &\nSave Revision Audit", fillcolor="#dcfce7", color="#15803d"];
+  restore [label="Restore Expense\n(Re-apply Preserved)", fillcolor="#ccfbf1", color="#0f766e"];
+
+  req -> lock;
+  lock -> ver;
+  ver -> conflict [label="Stale", color="#b91c1c"];
+  ver -> rev [label="Match", color="#15803d"];
+  rev -> apply [label="Old Zeroed"];
+  apply -> bump;
+  bump -> restore [label="Undo Delete", style=dashed, color="#0f766e"];
+}
+---
+digraph Slide6 {
+  rankdir=LR;
+  label="Slide 6: Debt Simplification & Settle Up"; labelloc=t; fontsize=16;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fillcolor="#ccfbf1", color="#0f766e"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  raw [label="Raw Pairwise Edges\n(Cycle-Prone)", fillcolor="#f1f5f9", color="#475569"];
+  net [label="group_user_net\n_balances", fillcolor="#dbeafe", color="#1d4ed8"];
+  heaps [label="Max-Creditor &\nMax-Debtor Heaps"];
+  min_tx [label="Minimal Transfers\n(<= N - 1 Edges)", fillcolor="#dcfce7", color="#15803d"];
+  leave [label="Leave Group Guard\nAll net_bal == 0?", shape=diamond, fillcolor="#fef3c7", color="#b45309"];
+  cross [label="Cross-Group\nSettle Batch", fillcolor="#ede9fe", color="#6d28d9"];
+
+  raw -> net [label="Aggregate"];
+  net -> heaps [label="Filter != 0"];
+  heaps -> min_tx [label="Greedy Match"];
+  net -> leave [label="Check Zero", color="#b45309"];
+  cross -> net [label="Allocate Slices", style=dashed, color="#6d28d9"];
+}
+---
+digraph Slide7 {
+  rankdir=LR;
+  label="Slide 7: Async Outbox & Background Jobs"; labelloc=t; fontsize=16;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fillcolor="#dcfce7", color="#15803d"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  pg [label="PostgreSQL TX\n+ outbox_events", shape=cylinder, style="filled", fillcolor="#dbeafe", color="#1d4ed8"];
+  relay [label="Outbox Relay\nWorker"];
+  broker [label="Kafka / SQS\nEvent Broker", fillcolor="#ffedd5", color="#c2410c"];
+  notify [label="Push, Email &\nReminders"];
+  recur [label="Recurring Cron\n(SKIP LOCKED)", fillcolor="#ede9fe", color="#6d28d9"];
+  ocr [label="S3 Receipts &\nOCR Worker", fillcolor="#e0f2fe", color="#0369a1"];
+  recon [label="Nightly Ledger\nReconciliation", fillcolor="#fee2e2", color="#b91c1c"];
+
+  pg -> relay [label="Poll PENDING"];
+  relay -> broker [label="Publish"];
+  broker -> notify [label="Deliver"];
+  recur -> pg [label="Auto-Create", style=dashed];
+  ocr -> pg [label="Pre-fill Draft", style=dashed];
+  recon -> pg [label="Verify Sum == 0", style=dotted, color="#b91c1c"];
+}
+---
+digraph Slide8 {
+  rankdir=LR;
+  label="Slide 8: Edge Cases & Reliability Guards"; labelloc=t; fontsize=16;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fillcolor="#f8fafc", color="#334155"];
+  edge [fontname="Helvetica", fontsize=10];
+
+  rounding [label="Remainder Rule\n(+1 Minor Unit)\nNo Lost Cent", fillcolor="#fef3c7", color="#b45309"];
+  lock_ord [label="Sorted Lock Order\n(min_id, max_id)\nNo Deadlocks", fillcolor="#fee2e2", color="#b91c1c"];
+  fx_iso [label="Multi-Currency\nIsolated Ledgers\nNever Mix INR+USD", fillcolor="#dbeafe", color="#1d4ed8"];
+  gdpr [label="Account Delete\nAnonymized Tombstone\nLedger Intact", fillcolor="#dcfce7", color="#15803d"];
+
+  ledger [label="Production-Safe\nSplitwise Ledger", fillcolor="#ede9fe", color="#6d28d9"];
+
+  rounding -> ledger [label="Exact Sum"];
+  lock_ord -> ledger [label="Deadlock-Free"];
+  fx_iso -> ledger [label="Clean FX"];
+  gdpr -> ledger [label="Immutable Audit"];
+}
