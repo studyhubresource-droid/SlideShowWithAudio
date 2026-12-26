@@ -5,7 +5,6 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {Maximize, Minus, Plus, RotateCcw} from 'lucide-react';
 
@@ -82,6 +81,7 @@ export function SvgPanZoomCanvas({
   const [pan, setPan] = useState<{x: number; y: number}>({x: 0, y: 0});
   const [isPanning, setIsPanning] = useState(false);
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const dragStartRef = useRef<{
     x: number;
     y: number;
@@ -111,17 +111,23 @@ export function SvgPanZoomCanvas({
     });
   }, []);
 
-  const handleWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
-    setZoom((current) => {
-      const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current * factor));
-      if (Math.abs(next - 1) < 0.04) {
-        setPan({x: 0, y: 0});
-        return 1;
-      }
-      return next;
-    });
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+      setZoom((current) => {
+        const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current * factor));
+        if (Math.abs(next - 1) < 0.04) {
+          setPan({x: 0, y: 0});
+          return 1;
+        }
+        return next;
+      });
+    };
+    el.addEventListener('wheel', onWheel, {passive: false});
+    return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
   const handlePointerDown = useCallback(
@@ -172,7 +178,7 @@ export function SvgPanZoomCanvas({
 
   return (
     <div
-      onWheel={handleWheel}
+      ref={containerRef}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}

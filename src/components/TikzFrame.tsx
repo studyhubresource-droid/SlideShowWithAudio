@@ -13,6 +13,10 @@ import {PythonDiagramsFrame} from './PythonDiagramsFrame';
 import {SvgPanZoomCanvas} from './SvgPanZoomCanvas';
 
 const tikzClientCache = new Map<string, {svg: string; warnings: string[]}>();
+const STATIC_TIKZ_ERROR =
+  'TikZ / CircuiTikZ compilation requires a Node.js backend server (/api/render/tikz), which is not available on static hosts like GitHub Pages. HTML, Mermaid, PlantUML, Python Diagrams, Asymptote, and Audio Lessons all run directly in the browser.';
+let apiTikzUnavailable =
+  typeof window !== 'undefined' && /\.github\.io$/i.test(window.location.hostname);
 
 interface TikzFrameProps {
   source: string;
@@ -73,6 +77,15 @@ export function TikzFrame({
       return;
     }
 
+    if (apiTikzUnavailable) {
+      setSvg(null);
+      setWarnings([]);
+      setError(STATIC_TIKZ_ERROR);
+      setLoading(false);
+      onSvgReady?.(null);
+      return;
+    }
+
     setLoading(true);
     setError(null);
 
@@ -83,6 +96,16 @@ export function TikzFrame({
       signal: controller.signal,
     })
       .then(async (res) => {
+        if (res.status === 405 || res.status === 404) {
+          apiTikzUnavailable = true;
+          if (cancelled) return;
+          setSvg(null);
+          setWarnings([]);
+          setError(STATIC_TIKZ_ERROR);
+          setLoading(false);
+          onSvgReady?.(null);
+          return;
+        }
         const data = (await res.json().catch(() => ({}))) as {
           svg?: string;
           warnings?: string[];
@@ -108,11 +131,10 @@ export function TikzFrame({
       .catch((err: unknown) => {
         if (cancelled) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        apiTikzUnavailable = true;
         setSvg(null);
         setWarnings([]);
-        setError(
-          'TikZ / CircuiTikZ compilation requires the Node.js backend server (/api/render/tikz), which is not available on static hosts like GitHub Pages. All other formats (HTML, Mermaid, PlantUML, Python Diagrams, Asymptote, and Audio Lessons) run directly in the browser.'
-        );
+        setError(STATIC_TIKZ_ERROR);
         setLoading(false);
         onSvgReady?.(null);
       });

@@ -537,6 +537,149 @@ async function compileAsymptotePass(
   }
 }
 
+let apiAsyLabelsUnavailable =
+  typeof window !== 'undefined' && /\.github\.io$/i.test(window.location.hostname);
+
+const LATEX_SYMBOLS: Record<string, string> = {
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
+  zeta: 'ζ', eta: 'η', theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ',
+  lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', varpi: 'ϖ', rho: 'ρ',
+  sigma: 'σ', tau: 'τ', upsilon: 'υ', phi: 'φ', varphi: 'φ', chi: 'χ',
+  psi: 'ψ', omega: 'ω',
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
+  Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+  circ: '°', degree: '°', pm: '±', mp: '∓', times: '×', cdot: '·', div: '÷',
+  leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠', approx: '≈',
+  equiv: '≡', infty: '∞', partial: '∂', nabla: '∇', sum: '∑', int: '∫',
+  sqrt: '√', cdotp: '·', ldots: '…', dots: '…',
+  rightarrow: '→', to: '→', leftarrow: '←', leftrightarrow: '↔',
+  Rightarrow: '⇒', Leftarrow: '⇐', uparrow: '↑', downarrow: '↓',
+  circlearrowleft: '↺', circlearrowright: '↻',
+  sin: 'sin', cos: 'cos', tan: 'tan', cot: 'cot', sec: 'sec', csc: 'csc',
+  log: 'log', ln: 'ln', exp: 'exp', lim: 'lim', max: 'max', min: 'min',
+};
+
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function latexToReadableParts(raw: string): {svgContent: string; bold: boolean; italic: boolean; scale: number} {
+  let s = raw.trim();
+  let bold = false;
+  let italic = false;
+  let scale = 1;
+
+  // Strip wrapping $...$ math delimiters
+  if (s.startsWith('$') && s.endsWith('$') && s.length >= 2) {
+    s = s.slice(1, -1).trim();
+    italic = true;
+  }
+  s = s.replace(/\$/g, '');
+
+  // Handle sizing & font commands
+  if (/\\(?:tiny|scriptsize|footnotesize|small)\b/.test(s)) scale = 0.85;
+  s = s.replace(/\\(?:tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE)\b\s*/g, '');
+  if (/\\textbf\s*\{/.test(s) || /\\mathbf\s*\{/.test(s) || /\\bf\b/.test(s)) {
+    bold = true;
+  }
+  s = s.replace(/\\(?:textbf|mathbf|text|mathrm|textrm|textit|mathit)\s*\{([^{}]*)\}/g, '$1');
+  s = s.replace(/\\vec\s*\{([^{}]*)\}/g, '$1\u20d7');
+  s = s.replace(/\\hat\s*\{([^{}]*)\}/g, '$1\u0302');
+  s = s.replace(/\\bar\s*\{([^{}]*)\}/g, '$1\u0304');
+  s = s.replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '($1)/($2)');
+  s = s.replace(/\\(?:quad|qquad|,|;|!)/g, ' ');
+  s = s.replace(/\\([a-zA-Z]+)/g, (_, cmd: string) => LATEX_SYMBOLS[cmd] ?? cmd);
+  s = s.replace(/\\([{}%])/g, '$1');
+
+  // Render simple subscripts (_x or _{xy}) and superscripts (^x or ^{xy}) as SVG <tspan>
+  const parts: string[] = [];
+  let i = 0;
+  let buf = '';
+  const flush = () => {
+    if (buf) {
+      parts.push(escapeXml(buf));
+      buf = '';
+    }
+  };
+  while (i < s.length) {
+    const ch = s[i];
+    if ((ch === '_' || ch === '^') && i + 1 < s.length) {
+      flush();
+      const isSub = ch === '_';
+      let token = '';
+      if (s[i + 1] === '{') {
+        const end = s.indexOf('}', i + 2);
+        if (end !== -1) {
+          token = s.slice(i + 2, end);
+          i = end + 1;
+        } else {
+          token = s.slice(i + 2);
+          i = s.length;
+        }
+      } else {
+        token = s[i + 1];
+        i += 2;
+      }
+      if (token === '°') {
+        parts.push('°');
+      } else {
+        const dy = isSub ? '0.26em' : '-0.36em';
+        const resetDy = isSub ? '-0.26em' : '0.36em';
+        parts.push(`<tspan font-size="72%" dy="${dy}">${escapeXml(token)}</tspan><tspan dy="${resetDy}">&#8203;</tspan>`);
+      }
+      continue;
+    }
+    if (ch !== '{' && ch !== '}') {
+      buf += ch;
+    }
+    i += 1;
+  }
+  flush();
+
+  return {svgContent: parts.join(''), bold, italic, scale};
+}
+
+function composeAsyWithBrowserLabels(baseSvg: string, labels: CapturedAsyLabel[]): string {
+  const asy = extractSvgInner(baseSvg);
+  if (!asy) return baseSvg;
+
+  const [asyX, asyY, asyW, asyH] = asy.viewBox;
+  const pad = 18;
+  const uMinX = asyX - pad;
+  const uMinY = asyY - pad;
+  const uW = asyW + pad * 2;
+  const uH = asyH + pad * 2;
+
+  const textEls = labels.map((lbl) => {
+    const {svgContent, bold, italic, scale} = latexToReadableParts(lbl.s);
+    const fontSize = Math.max(7, (lbl.fs > 0 ? lbl.fs : 11) * scale);
+    const fill = `rgb(${Math.round(lbl.r * 255)},${Math.round(lbl.g * 255)},${Math.round(lbl.b * 255)})`;
+    // Asymptote align: alignX in [-1..1] (-1 = right of point, 1 = left of point), alignY similar
+    const textAnchor = lbl.alignX > 0.25 ? 'start' : lbl.alignX < -0.25 ? 'end' : 'middle';
+    const dominantBaseline =
+      lbl.alignY > 0.25 ? 'text-after-edge' : lbl.alignY < -0.25 ? 'text-before-edge' : 'central';
+    const dx = lbl.alignX > 0.25 ? 2 : lbl.alignX < -0.25 ? -2 : 0;
+    const dy = lbl.alignY > 0.25 ? -2 : lbl.alignY < -0.25 ? 2 : 0;
+    const opacityAttr = lbl.opacity < 0.99 ? ` opacity="${lbl.opacity.toFixed(2)}"` : '';
+    const weightAttr = bold ? ' font-weight="700"' : ' font-weight="500"';
+    const styleAttr = italic && !bold ? ' font-style="italic"' : '';
+
+    return `<text x="${(lbl.x + dx).toFixed(2)}" y="${(lbl.y + dy).toFixed(2)}" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="${fontSize.toFixed(2)}" fill="${fill}" text-anchor="${textAnchor}" dominant-baseline="${dominantBaseline}" stroke="white" stroke-width="2.4" stroke-linejoin="round" paint-order="stroke"${weightAttr}${styleAttr}${opacityAttr}>${svgContent}</text>`;
+  });
+
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${uW.toFixed(3)}" height="${uH.toFixed(3)}" viewBox="${uMinX.toFixed(3)} ${uMinY.toFixed(3)} ${uW.toFixed(3)} ${uH.toFixed(3)}">`,
+    `<rect x="${uMinX.toFixed(3)}" y="${uMinY.toFixed(3)}" width="${uW.toFixed(3)}" height="${uH.toFixed(3)}" fill="white"/>`,
+    asy.inner,
+    ...textEls,
+    '</svg>',
+  ].join('');
+}
+
 async function compileAsymptote(
   source: string,
   wants3D: boolean
@@ -553,39 +696,39 @@ async function compileAsymptote(
     return {output: baseSvg, warnings, usedLatexLabels: false};
   }
 
-  // Typeset captured Asymptote labels with genuine Computer Modern LaTeX (amsmath/amssymb).
-  try {
-    const res = await fetch('/api/render/asy-labels', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        labels: pass.labels,
-        widthBp: pass.metrics.maxX - pass.metrics.minX,
-        heightBp: pass.metrics.maxY - pass.metrics.minY,
-      }),
-    });
+  // Typeset captured Asymptote labels with genuine Computer Modern LaTeX when Node backend is available.
+  if (!apiAsyLabelsUnavailable) {
+    try {
+      const res = await fetch('/api/render/asy-labels', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          labels: pass.labels,
+          widthBp: pass.metrics.maxX - pass.metrics.minX,
+          heightBp: pass.metrics.maxY - pass.metrics.minY,
+        }),
+      });
 
-    if (res.ok) {
-      const data = (await res.json()) as {svg?: string | null};
-      if (data.svg) {
-        const composed = composeAsyAndLatexSvg(baseSvg, data.svg);
-        if (composed) {
-          return {output: composed, warnings, usedLatexLabels: true};
+      if (res.status === 405 || res.status === 404) {
+        apiAsyLabelsUnavailable = true;
+      } else if (res.ok) {
+        const data = (await res.json()) as {svg?: string | null};
+        if (data.svg) {
+          const composed = composeAsyAndLatexSvg(baseSvg, data.svg);
+          if (composed) {
+            return {output: composed, warnings, usedLatexLabels: true};
+          }
         }
       }
+    } catch {
+      apiAsyLabelsUnavailable = true;
     }
-  } catch {
-    // Fall back below if the local LaTeX label renderer is unreachable or rejects a macro.
   }
 
-  // Graceful fallback: re-render with built-in stroke labels so the diagram still displays.
-  const fallbackPass = await compileAsymptotePass(code, false, false);
+  // Clean browser-native math label overlay (zero server required, readable Unicode Greek/subscripts/vectors).
   return {
-    output: epsToSvg(fallbackPass.rawOutput),
-    warnings: [
-      ...warnings,
-      'Fell back to plain stroke labels (a label could not be typeset with LaTeX).',
-    ],
+    output: composeAsyWithBrowserLabels(baseSvg, pass.labels),
+    warnings,
     usedLatexLabels: false,
   };
 }
