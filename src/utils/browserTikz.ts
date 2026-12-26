@@ -37,8 +37,8 @@ const DISALLOWED_TEX_PATTERNS: Array<{pattern: RegExp; reason: string}> = [
 ];
 
 const MAX_SOURCE_LENGTH = 200_000;
-const MAX_CACHE_ENTRIES = 30;
-const COMPILE_TIMEOUT_MS = 25_000;
+const MAX_CACHE_ENTRIES = 40;
+const COMPILE_TIMEOUT_MS = 60_000;
 
 interface NormalizedTikzInput {
   body: string;
@@ -78,6 +78,19 @@ let renderQueue: Promise<unknown> = Promise.resolve();
 let tikzWorker: Worker | null = null;
 let nextJobId = 1;
 const pendingJobs = new Map<number, PendingJob>();
+
+// Warm prefetch TeX assets in background immediately so first render is instant.
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    try {
+      const base = new URL('vendor/tikz-tex/', document.baseURI).href;
+      void fetch(`${base}core.dump.gz`).catch(() => {});
+      void fetch(`${base}tex_files.tar.gz`).catch(() => {});
+    } catch {
+      // Ignore prefetch network errors
+    }
+  }, 1000);
+}
 
 function enqueueRender<T>(task: () => Promise<T>): Promise<T> {
   const result = renderQueue.then(task, task);
